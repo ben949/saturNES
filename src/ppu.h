@@ -308,8 +308,9 @@ static inline void ppu_record_line(ppu_t *p, int line)
 int     ppu_begin_line(ppu_t *p, int line);          /* records the line; returns sprite 0 hit X or -1 */
 void    ppu_capture_frame(ppu_t *p);
 /* First line >= from whose start could change $2002 (sprite 0 hit or
- * overflow found there); 240 if none before vblank. */
-uint32_t ppu_status_change_line(ppu_t *p, uint32_t from);                 /* at the start of vblank */
+ * overflow found there); 240 if none before vblank. ahead: nothing that decides
+ * where sprite 0 hits changes in that many lines (the CPU waits), so look there for it. */
+uint32_t ppu_status_change_line(ppu_t *p, uint32_t from, uint32_t ahead);
 void    ppu_end_visible_line(ppu_t *p);
 void    ppu_end_prerender_line(ppu_t *p);
 

@@ -24,6 +24,13 @@ const uint32_t *const nes_palette_rgb = nes_palette_888;
 
 static void ppu_sync_slow(nes_t *n);
 static void chr_early(nes_t *n, uint32_t line);
+/* (at the end of the file) */
+static uint32_t lines_ahead(const nes_t *n, uint32_t deadline);
+#ifdef __sh__
+static uint8_t z2_map_here(const nes_t *n);
+static uint8_t z2_map;                       /* Zelda II: z2_map_run */
+static void z2_map_run(nes_t *n, uint32_t deadline);
+#endif
 /* Code that runs at most now and then is made small (the image is nearly full) */
 #define COLD_CODE _Pragma("GCC push_options") _Pragma("GCC optimize (\"Os\")")
 #define COLD_END  _Pragma("GCC pop_options")
@@ -92,12 +99,24 @@ static void map_prg16(nes_t *n, int half, uint32_t bank)
     const int was_joined = n->cpu.rmap[0xC0] == n->cpu.rmap[0xBF] + 256;
     if (map[0] == base)
         return;                              /* already mapped */
-    for (p = 0; p < 64; p += 4) {
-        uint8_t *b = (uint8_t *)base + (p << 8);
-        map[p] = b;
-        map[p + 1] = b + 0x100;
-        map[p + 2] = b + 0x200;
-        map[p + 3] = b + 0x300;
+    {
+        /* From the end down, a store and an addition each (HIDE: GCC would work
+         * each address out from a constant in memory instead) */
+#ifdef __sh__
+#define HIDE(x) __asm__("" : "+r"(x))
+#else
+#define HIDE(x) (void)0
+#endif
+#define MAP1 *--m = b; b += step; HIDE(b);
+        uint8_t **m = map + 64, *b = (uint8_t *)base + 0x3F00;
+        int32_t step = -0x100;
+        HIDE(step);
+        do {
+            MAP1 MAP1 MAP1 MAP1 MAP1 MAP1 MAP1 MAP1
+            HIDE(m);
+        } while (m != map);
+#undef MAP1
+#undef HIDE
     }
     /* Code regions of the SH-2 core for $8000-$FFFF: one when the two
      * halves are contiguous in host memory, else one per half. (Cheaper
@@ -2795,6 +2814,9 @@ int nes_load(nes_t *n, const uint8_t *rom, uint32_t size, ppu_page_t *pool, int3
     n->bd = (uint8_t)bd_board(mapper);
     n->rng_loop = (mapper == 0);
     n->tile_loop = (mapper == 7);
+#ifdef __sh__
+    z2_map = z2_map_here(n);
+#endif
     n->battery = (rom[6] & 0x02) != 0;
     n->mirroring = (rom[6] & 1) ? PPU_MIRROR_VERTICAL : PPU_MIRROR_HORIZONTAL;
 
@@ -3220,7 +3242,7 @@ static int try_idle_skip(nes_t *n, uint32_t deadline)
             return -1;                       /* changed after the loop read it */
         if (n->hit_pending && (int32_t)(n->hit_at - deadline) < 0)
             deadline = n->hit_at;
-        line = ppu_status_change_line(&n->ppu, n->next_boundary);
+        line = ppu_status_change_line(&n->ppu, n->next_boundary, lines_ahead(n, deadline));
         if (line <= 240 && (int32_t)(bcycle(n, line) - deadline) < 0)
             deadline = bcycle(n, line);
     }
@@ -3516,7 +3538,7 @@ static void loop_stop(nes_t *n, uint32_t target)
                     }
                     if (n->hit_pending && (int32_t)(n->hit_at - deadline) < 0)
                         deadline = n->hit_at;
-                    line = ppu_status_change_line(&n->ppu, n->next_boundary);
+                    line = ppu_status_change_line(&n->ppu, n->next_boundary, lines_ahead(n, deadline));
                     if (line <= 240 && (int32_t)(bcycle(n, line) - deadline) < 0)
                         deadline = bcycle(n, line);
                 }
@@ -3585,6 +3607,11 @@ static void loop_stop(nes_t *n, uint32_t target)
         return;
     }
     if (n->mapper == 20 && count_loop_run(n, pc, target)) {
+        arm.armed = 0;
+        return;
+    }
+    if (z2_map && (pc == 0x892D || pc == 0x8C39) && n->mmc1.prg == 0) {
+        z2_map_run(n, target);
         arm.armed = 0;
         return;
     }
@@ -5389,3 +5416,115 @@ static __attribute__((noinline)) void more_init(nes_t *n)
 COLD_CODE
 #include "boards.h"
 #include "fds.h"
+
+/* How many lines from the next one start before `deadline` (or fewer): as far as sprite
+ * 0's hit is worth looking for. 0: not at all (the banks or v are not what they seem). */
+static __attribute__((noinline)) uint32_t lines_ahead(const nes_t *n, uint32_t deadline)
+{
+    const uint32_t b = n->next_boundary;
+    int32_t d;
+    if (n->latch_chr || n->eol_done || b - 1u >= 239u)
+        return 0;
+    d = (int32_t)(deadline - bcycle(n, b));
+    return d < 256 ? 0u : ((uint32_t)d >> 7) + 1u;   /* (one line: not worth it) */
+}
+
+/*
+ * Zelda II's map: it is kept packed, a byte for a run of up to 16 tiles, and for each byte
+ * the game maps the bank of the map, reads it, and maps bank 0 again (ten writes to $E000):
+ *   $E001: the bank in $0769 / LDA ($0E),Y / AND #$0F / STA $02 / LDA ($0E),Y / 4 x LSR /
+ *          SEC / ADC $03 / STA $03 / PHA / bank 0 / PLA / RTS            (139 cycles with the JSR)
+ * Two loops call it. A new column (each step sideways: some 170 bytes in a frame):
+ *   $892D: JSR $E001 / INY / CMP $76 / BCC $892D
+ * and a row (or all of them, coming back to the map):
+ *   $8C30: JSR $E001 / CMP #$41 / BPL $8C45 / LDA $02
+ *   $8C39: STA $0480,X / INX / CPX $03 / BNE $8C39 / INY / JMP $8C30
+ * That was most of a frame. Whole times round are done here, with the same result: RAM,
+ * what is left on the stack, flags, cycles. The banks end as they were. pc: $892D or $8C39,
+ * where the core stops. The code is looked at once, when the game is loaded (z2_map_here).
+ */
+#ifdef __sh__
+static __attribute__((noinline)) void z2_map_run(nes_t *n, uint32_t deadline)
+{
+    cpu6502_t *const c = &n->cpu;
+    uint8_t *const r = n->ram_p;
+    const uint32_t base = r[0x0E] | (uint32_t)r[0x0F] << 8, end = r[0x76], row = c->pc != 0x892D;
+    /* (the map was copied to $7C00: the banks do not even matter there) */
+    const uint8_t *const b = base < 0x8000u ? n->wram + (base & 0x1FFFu)
+                                            : n->prg + (r[0x769] & 7u) * 0x4000u + (base & 0x3FFFu);
+    uint32_t y = c->y, x = c->x, sum = r[0x03], v = 0, op = 0, cyc = c->cycles, s = c->s, k = 0;
+
+    if (n->mmc1.count || (n->mmc1.ctrl & 0x0C) != 0x0C || base < 0x6000u || base > 0xBF00u ||
+        (base > 0x7F00u && base < 0x8000u) || (row && c->a != r[0x02]) ||
+        c->jammed || c->nmi_pending || (c->irq_line && !c->i))
+        return;
+    for (; (int32_t)(deadline - cyc) > (row ? (int32_t)((sum - x - 1u) & 0xFFu) * 13 + 165 : 149); k = 1) {
+        if (row) {
+            const uint8_t t = r[0x02];
+            do {
+                r[0x480u + x] = t;
+                x = (x + 1u) & 0xFFu;
+                cyc += 13;
+            } while (x != sum);
+            y = (y + 1u) & 0xFFu;
+            cyc += 4;                        /* (the branch not taken, INY, JMP) */
+        }
+        op = b[y];
+        v = sum;
+        sum = (sum + (op >> 4) + 1u) & 0xFFu;
+        r[0x02] = op & 0x0F;
+        cyc += (base & 0xFFu) + y > 0xFFu ? 141u : 139u;
+        if (row) {
+            cyc += 5;
+            if (!((sum - 0x41u) & 0x80u)) {
+                k = 2;
+                break;
+            }
+            cyc += 2;
+        } else {
+            y = (y + 1u) & 0xFFu;
+            cyc += 7;
+            if (sum >= end) {
+                k = 2;
+                break;
+            }
+            cyc++;
+        }
+    }
+    if (!k)
+        return;
+    r[0x03] = (uint8_t)sum;
+    for (op = 0; op < 5u; op++) {
+        static const uint8_t left[5] = { 0x89, 0x2F, 0, 0xE0, 0x18 };
+        r[0x100u + ((s - op) & 0xFFu)] = op == 2 ? (uint8_t)sum : row && op < 2 ? (op ? 0x32 : 0x8C) : left[op];
+    }
+    c->v = (uint8_t)((~v & sum & 0x80u) >> 7);   /* (the nibble's bit 7 is 0) */
+    c->a = (uint8_t)sum;
+    c->x = (uint8_t)x;
+    c->y = (uint8_t)y;
+    c->c = sum >= (row ? 0x41u : end);
+    c->n_val = c->z_val = (uint8_t)(sum - (row ? 0x41u : end));
+    if (k == 2)
+        c->pc = row ? 0x8C45 : 0x8935;
+    else if (row)
+        c->a = c->n_val = c->z_val = r[0x02];
+    c->cycles = cyc;
+}
+#endif
+
+#ifdef __sh__
+/* Is it the game whose map z2_map_run unpacks? A hash of the four pieces of code
+ * ($892D, $8C30 in bank 0, $E001, $FFC5). */
+static __attribute__((noinline)) uint8_t z2_map_here(const nes_t *n)
+{
+    static const uint32_t piece[4] = {       /* where, and how long << 24 */
+        0x0800092Du, 0x15000C30u, 0x1A01E001u, 0x1B01FFC5u };
+    uint32_t i, k, h = 0;
+    if (n->mapper != 1 || n->prg_size != 0x20000u)
+        return 0;
+    for (k = 0; k < 4u; k++)
+        for (i = 0; i < piece[k] >> 24; i++)
+            h = (h << 5) - h + n->prg[(piece[k] & 0xFFFFFFu) + i];
+    return h == 0xEE1A5E3Fu;
+}
+#endif

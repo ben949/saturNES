@@ -954,17 +954,16 @@ static const uint8_t *sprite_row(const uint8_t *const *dp, const uint8_t *o, int
 #endif
 
 #ifdef PPU_PAGE_4BPP
-/* Pixel x (0-7) of a 4-bit row word. */
-#define PIX4(w, x) (((w) >> ((7 - (x)) * 4)) & 15)
-
-static int sprite0_hit(const ppu_t *p, int line)
+#pragma GCC push_options
+#pragma GCC optimize ("Os")
+static __attribute__((noinline)) int sprite0_hit(const ppu_t *p, int line)
 {
     const uint8_t *o = p->oam;
     uint16_t v = p->v;
     int fine_y = (v >> 12) & 7, cx = v & 31, cy = (v >> 5) & 31, ns = (v >> 10) & 3;
     int bg_slot = (p->ctrl & 0x10) ? 4 : 0;
-    int k, h = (p->ctrl & 0x20) ? 16 : 8, row = line - (o[0] + 1), stile;
-    uint32_t sw;
+    int k, x, h = (p->ctrl & 0x20) ? 16 : 8, row = line - (o[0] + 1), stile;
+    uint32_t sw, bg, pos, tx;
 
     if (o[2] & 0x80)
         row = h - 1 - row;
@@ -978,30 +977,33 @@ static int sprite0_hit(const ppu_t *p, int line)
         stile = ((p->ctrl & 0x08) << 5) | o[1];
     }
     sw = ((const uint32_t *)(p->spr_sep ? p->sdpage : p->dpage)[stile >> 6])[(stile & 63) * 8 + row];
+    if (!sw)
+        return -1;                           /* (nothing of the sprite on this line) */
 
-    for (k = 0; k < 8; k++) {
-        int x = o[3] + k;
-        int c, pos, tx, nsx, tile;
-        if (x > 254)
-            break;                           /* no hit at x = 255 */
-        if (x < 8 && (p->mask & 0x06) != 0x06)
-            continue;                        /* left-edge clipping */
-        c = (int)((o[2] & 0x40) ? PIX4(sw, 7 - k) : PIX4(sw, k));
-        if (!c)
-            continue;
-        pos = p->x + x;
-        tx = cx + (pos >> 3);
-        nsx = ns;
-        if (tx >= 32) {
-            tx -= 32;
-            nsx ^= 1;
-        }
-        tile = p->nt[nsx][cy * 32 + tx];
-        if (PIX4(((const uint32_t *)p->dpage[bg_slot + (tile >> 6)])[(tile & 63) * 8 + fine_y], pos & 7))
+    /* the background's 8 pixels there, from at most two tiles */
+    x = o[3];
+    bg = 0;
+    pos = (uint32_t)(p->x + x);
+    tx = (uint32_t)cx + (pos >> 3);
+    for (k = 0; k < 2; k++, tx++) {
+        const uint32_t tile = p->nt[ns ^ (int)((tx >> 5) & 1u)][(uint32_t)cy * 32u + (tx & 31u)];
+        uint32_t w = ((const uint32_t *)p->dpage[bg_slot + (int)(tile >> 6)])[(tile & 63u) * 8u + (uint32_t)fine_y];
+        if (k == 0) {
+            bg = w;
+            pos &= 7u;
+        } else
+            for (; pos; pos--, w <<= 4)
+                bg = (bg << 4) | (w >> 28);
+    }
+    for (; bg && x < 255; x++, bg <<= 4) {   /* (no hit at x = 255) */
+        const uint32_t c = (o[2] & 0x40) ? sw & 15u : sw >> 28;
+        if (c && (bg >> 28) && (x >= 8 || (p->mask & 0x06) == 0x06))   /* (left-edge clipping) */
             return x;
+        sw = (o[2] & 0x40) ? sw >> 4 : sw << 4;
     }
     return -1;
 }
+#pragma GCC pop_options
 #else
 static int sprite0_hit(const ppu_t *p, int line)
 {
@@ -1135,7 +1137,9 @@ int ppu_begin_line(ppu_t *p, int line)
     return sprite0_hit(p, line);
 }
 
-uint32_t ppu_status_change_line(ppu_t *p, uint32_t from)
+#pragma GCC push_options
+#pragma GCC optimize ("Os")
+uint32_t ppu_status_change_line(ppu_t *p, uint32_t from, uint32_t ahead)
 {
     uint32_t line = 240;
     const int show_spr = (p->mask & 0x10) != 0;
@@ -1150,8 +1154,23 @@ uint32_t ppu_status_change_line(ppu_t *p, uint32_t from)
     if ((p->mask & 0x18) == 0x18 && !(p->status & 0x40)) {
         const uint32_t y0 = (uint32_t)p->oam[0] + 1;
         const uint32_t h = (p->ctrl & 0x20) ? 16 : 8;
-        if (y0 + h > from)
+        if (y0 + h > from) {
             line = (y0 > from) ? y0 : from;
+            if (ahead && line == from) {
+                /* On sprite 0's lines. Nothing is written while the CPU waits, so look
+                 * now where the hit will be (it was woken at each of these lines: Zelda
+                 * II's status bar, 19 a frame). v: as at the end of each line. */
+                const uint16_t v = p->v;
+                uint32_t l;
+                for (l = from; l < 240 && l < y0 + h && l < from + ahead; l++) {
+                    p->v = (uint16_t)((incr_y_v(p->v) & ~0x041Fu) | (p->t & 0x041Fu));
+                    if (sprite0_hit(p, (int)l) >= 0)
+                        break;
+                }
+                p->v = v;
+                line = l < y0 + h ? l : 240;
+            }
+        }
     }
     if (show_spr && p->any_ovf && !(p->status & 0x20)) {
         uint32_t l;
@@ -1164,6 +1183,7 @@ uint32_t ppu_status_change_line(ppu_t *p, uint32_t from)
     }
     return line;
 }
+#pragma GCC pop_options
 
 void ppu_capture_frame(ppu_t *p)
 {
