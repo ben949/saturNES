@@ -16,8 +16,10 @@
 #define SND_N163_H
 
 #define N163_SLOT(c) (FM0 + (c))         /* (the VRC7's: no game has both) */
-#define N163_WAVES   SND_V6PULSE         /* 256 bytes each, to 0x7000 */
-#define N163_PLACES  96
+#define N163_WAVES   SND_V6PULSE         /* to 0x7000 */
+#define N163_PLACE   258u                /* bytes: up to 256 samples and the first again (the SCSP
+                                          * mixes a loop's last sample with the one behind it) */
+#define N163_PLACES  95
 
 static uint8_t  n163_r[128];             /* the chip's RAM */
 static uint8_t  n163_mode;               /* submapper (bits 0-3), bit 7: sound off */
@@ -50,7 +52,7 @@ static void n163_write(uint8_t k, uint8_t v)
  * it is new), each repeated `rep` times */
 static uint32_t n163_wave(uint32_t at, uint32_t len, uint32_t rep)
 {
-    uint32_t h = len, k, i, j, n = 0, w = 0;
+    uint32_t h = len, k, i, j, n = 0, w = 0, first = 0;
     for (i = 0; i < len; i++) {
         const uint32_t x = (at + i) & 0xFF;
         h = h * 33u + ((x & 1) ? n163_r[x >> 1] >> 4 : n163_r[x >> 1] & 15) + (h >> 27);
@@ -71,12 +73,15 @@ static uint32_t n163_wave(uint32_t at, uint32_t len, uint32_t rep)
     for (i = 0; i < len; i++) {
         const uint32_t x = (at + i) & 0xFF;
         const uint32_t s = (uint32_t)(((x & 1) ? n163_r[x >> 1] >> 4 : n163_r[x >> 1] & 15) - 8) * 16u & 0xFFu;
+        if (!i)
+            first = s;
         for (j = 0; j < rep; j++, n++) {
             w = w << 8 | s;
             if (n & 1)
-                PCM_PUT(N163_WAVES + k * 256u + (n & ~1u), (uint16_t)w);
+                PCM_PUT(N163_WAVES + k * N163_PLACE + (n & ~1u), (uint16_t)w);
         }
     }
+    PCM_PUT(N163_WAVES + k * N163_PLACE + n, (uint16_t)(first << 8));   /* (n is even) */
     return k;
 }
 
@@ -121,7 +126,7 @@ static void n163_update(void)
         if (n163_new || s_sa[s] >= N163_PLACES) {
             const uint32_t k = n163_wave(r[6], len, rep);
             if (s_sa[s] != k) {
-                const uint32_t a = N163_WAVES + k * 256u;
+                const uint32_t a = N163_WAVES + k * N163_PLACE;
                 const uint16_t last = (uint16_t)(len * rep - 1u);
                 s_sa[s] = (uint16_t)k;
                 if (!kon[s] || last != n163_last[c])

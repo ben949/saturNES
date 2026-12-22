@@ -24,6 +24,11 @@
 
 #define LOGIC_TICK  32u                  /* output samples per update */
 #define CPS_8       10362u               /* NES cycles per output sample x 256 */
+/* The pulses' loop, a sample before the wave's second copy: the SCSP mixes a
+ * loop's last sample with the one behind it in memory, and this way that is
+ * still this wave (the next duty's was a tick every loop). */
+#define PULSE_LSA   (SND_WAVE_N - 1)
+#define PULSE_LEA   (2 * SND_WAVE_N - 2)
 
 static uint16_t cur_t;                   /* time stamp of what is emitted now */
 static uint16_t *out_p;
@@ -194,8 +199,8 @@ static void sources_init(void)
     int s;
     for (s = 0; s < NCH; s++)
         slot_init(s);
-    slot_source(P0, SND_PULSE, SND_WAVE_N, 2 * SND_WAVE_N - 1, 0, 1);
-    slot_source(P1, SND_PULSE, SND_WAVE_N, 2 * SND_WAVE_N - 1, 0, 1);
+    slot_source(P0, SND_PULSE, PULSE_LSA, PULSE_LEA, 0, 1);
+    slot_source(P1, SND_PULSE, PULSE_LSA, PULSE_LEA, 0, 1);
     start_k[0] = start_k[1] = 0;
     slot_source(TRI, SND_TRI, 0, SND_WAVE_N - 1, 0, 1);
     slot_source(NOISE, SND_NOISE_L, 0, SND_NOISE_L_N - 1, 0, 1);
@@ -446,13 +451,13 @@ static void mmc5_update(void)
                 late = 0x7FFF;
             const uint16_t k = (uint16_t)(((late * (SND_WAVE_N >> set)) / (16u * (p + 1u))) & (SND_WAVE_N - 1));
             restart(s, SND_PULSE + ((uint32_t)key * SND_PULSE_N + k) * 2u,
-                    (uint16_t)(SND_WAVE_N - k), (uint16_t)(2 * SND_WAVE_N - 1 - k), 0);
+                    (uint16_t)(PULSE_LSA - k), (uint16_t)(PULSE_LEA - k), 0);
             x_start_k[c] = k;
             s_sa[s] = key;
             retrig[s] = 0;
         } else if (s_sa[s] != key) {
             slot_source(s, SND_PULSE + ((uint32_t)key * SND_PULSE_N + x_start_k[c]) * 2u,
-                        (uint16_t)(SND_WAVE_N - x_start_k[c]), (uint16_t)(2 * SND_WAVE_N - 1 - x_start_k[c]), 0, 1);
+                        (uint16_t)(PULSE_LSA - x_start_k[c]), (uint16_t)(PULSE_LEA - x_start_k[c]), 0, 1);
             s_sa[s] = key;
         }
         if (on && v)
@@ -488,7 +493,7 @@ static void update(void)
                 late = 0x7FFF;
             const uint16_t k = (uint16_t)(((late * (SND_WAVE_N >> set)) / (16u * (p + 1u))) & (SND_WAVE_N - 1));
             if (restart(c, SND_PULSE + ((uint32_t)key * SND_PULSE_N + k) * 2u,
-                        (uint16_t)(SND_WAVE_N - k), (uint16_t)(2 * SND_WAVE_N - 1 - k), 0)) {
+                        (uint16_t)(PULSE_LSA - k), (uint16_t)(PULSE_LEA - k), 0)) {
                 start_k[c] = k;
                 s_sa[c] = key;
             }
@@ -496,7 +501,7 @@ static void update(void)
         } else if (s_sa[c] != key) {
             /* same loop, other waveform: the slot plays on */
             slot_source(c, SND_PULSE + ((uint32_t)key * SND_PULSE_N + start_k[c]) * 2u,
-                        (uint16_t)(SND_WAVE_N - start_k[c]), (uint16_t)(2 * SND_WAVE_N - 1 - start_k[c]), 0, 1);
+                        (uint16_t)(PULSE_LSA - start_k[c]), (uint16_t)(PULSE_LEA - start_k[c]), 0, 1);
             s_sa[c] = key;
         }
         if (on)

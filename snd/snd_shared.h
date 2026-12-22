@@ -32,7 +32,7 @@
  * periods) and the saw's 7-step staircase (sets 0-5) */
 #define SND_V6PULSE     0x01000         /* 4 sets x 8 duties x 256 x 16-bit */
 #define SND_V6P_SETS    4
-#define SND_V6SAW       0x05000         /* 6 sets x 256 x 16-bit */
+#define SND_V6SAW       0x05002         /* 6 sets x 256 x 16-bit (and one, see SND_NOISE_S) */
 #define SND_V6SAW_SETS  6
 /* The VRC7's sine waves, in the same space (snd_fill_exp: no game has both
  * chips): 1024 samples a period, as the manual's MDL table counts them. The
@@ -45,7 +45,10 @@
 #define SND_PULSE_N     512             /* each pulse wave twice: a slot can start
                                          * anywhere in the first and loop the second */
 #define SND_TRI         0x1E800         /* sets x 256 x 16-bit */
-#define SND_NOISE_S     0x1F000         /* 93 x 16-bit, short mode */
+/* The SCSP mixes a loop's last sample with the one behind it in memory, so
+ * every table is followed by its first sample again. (Sets that lie one after
+ * the other all begin alike: only the last one needs it.) */
+#define SND_NOISE_S     0x1F002         /* 93 x 16-bit, short mode */
 #define SND_NOISE_S8    0x1F100         /* 93 x 8 x 16-bit, 8x ZOH short mode */
 #define SND_NOISE_L     0x20000         /* 32767 x 16-bit, long mode */
 #define SND_NOISE_L8    0x30000         /* 4095 x 8 x 16-bit, 8x ZOH long mode */
@@ -156,7 +159,7 @@ static void snd_fill_waves(void (*put)(unsigned long, unsigned short))
                     (unsigned short)(duty[d][((i << j) & 255) >> 5] ? 3615 : -3615));
     /* triangle: 32 steps (15..0..15), x 544, centred */
     for (j = 0; j < SND_TRI_SETS; j++)
-        for (i = 0; i < SND_WAVE_N; i++) {
+        for (i = 0; i <= SND_WAVE_N; i++) {
             int v;
             k = ((i << j) & 255) >> 3;
             v = (k < 16) ? (int)(15 - k) : (int)(k - 16);
@@ -188,6 +191,10 @@ static void snd_fill_waves(void (*put)(unsigned long, unsigned short))
             }
             s = (s >> 1) | ((((s >> 0) ^ (s >> tap)) & 1) << 14);
         }
+        /* (the first step is a 1) */
+        put((k ? SND_NOISE_S : SND_NOISE_L) + n * 2, (unsigned short)-2370);
+        put((k ? SND_NOISE_S8 : SND_NOISE_L8) + n8 * 16, (unsigned short)-2370);
+        put((k ? SND_NOISE_S64 : SND_NOISE_L64) + n64 * 128, (unsigned short)-2370);
     }
 }
 
@@ -235,14 +242,14 @@ static void snd_fill_exp(void (*put)(unsigned long, unsigned short), int vrc7)
      * <= D (duty D+1 of 16); same level per volume step as the 2A03's */
     for (j = 0; j < SND_V6P_SETS; j++)
         for (d = 0; d < 8; d++)
-            for (i = 0; i < SND_WAVE_N; i++)
+            for (i = 0; i <= SND_WAVE_N; i++)
                 put(SND_V6PULSE + ((j * 8 + d) * SND_WAVE_N + i) * 2,
                     (unsigned short)((15 - (((i << j) & 255) >> 4)) <= d ? 3615 : -3615));
     /* VRC6 saw: the accumulator after k of its 7 steps holds k x A (output
      * its top 5 bits): a staircase of 7 steps; full scale here is A = 42
      * (6 x 42 / 8 = 31.5 volume steps, 15183 peak to peak at 482 a step) */
     for (j = 0; j < SND_V6SAW_SETS; j++)
-        for (i = 0; i < SND_WAVE_N; i++) {
+        for (i = 0; i <= SND_WAVE_N; i++) {
             k = ((((i << j) & 255) * 7) >> 8);
             put(SND_V6SAW + (j * SND_WAVE_N + i) * 2,
                 (unsigned short)(short)(((long)k * 2 - 6) * 7591 / 6));

@@ -249,6 +249,10 @@ static struct {
         uint8_t  valid;
         uint8_t  ntmix;                              /* drawn with per-row nametables */
 } _map_sig[SLOTS];
+/* _map_buf holds the last map built whole: the slot it was for (-1: not to be
+ * used again; its _map_sig has the pages) and the version of the nametables */
+static int32_t _buf_slot = -1;
+static uint32_t _buf_ver;
 
 /* ------------------------------------------------------------------------ */
 /* Text layer                                                               */
@@ -542,6 +546,7 @@ video_game_begin(void)
         }
         for (c = 0; c < SLOTS; c++)
                 _map_sig[c].valid = 0;
+        _buf_slot = -1;
         _linked = _drawn = _pending = _shown = -1;
         _wait_n = 0;
         _delay = DELAY_START;           /* (the start is the heaviest part of most games) */
@@ -777,7 +782,60 @@ _sig_rows(int32_t s)
         }
 }
 
-static void
+/* A game that scrolls writes a column every few frames, and then every slot's
+ * map is built whole. Still in _map_buf from the build before, with the same pages
+ * everywhere: draw only the rows written since (the next slots': none). 0: not so.
+ * (One look at the whole map, not one at each row: a game whose pages change is
+ * out at the first that differs, and pays nothing.) */
+static __noinline int
+_buf_again(const ppu_frame_t *f, const ppu_line_state_t *ls)
+{
+        const uint32_t *a, *b, *const end = (const uint32_t *)&_rowp[4];
+        uint32_t rows[PPU_NT_PAGES];
+        int q, e, i;
+
+        if (_buf_slot < 0 || _ntmix || _m2frame)
+                return 0;
+        for (i = 0; i < 4; i++)
+                if (_map_sig[_buf_slot].phys[i] != ls->nt_phys[i])
+                        return 0;
+        a = (const uint32_t *)_rowp;
+        b = (const uint32_t *)_map_sig[_buf_slot].rowp;
+        while (a < end)
+                if (*a++ != *b++)
+                        return 0;
+        for (i = 0; i < PPU_NT_PAGES; i++) {
+                const uint32_t *const cv = &f->cver[i * 32];
+                uint32_t m = 0;
+                if (_buf_ver != f->ciram_ver) {
+                        for (q = 29; q >= 0; q--)
+                                m = (m << 1) | (cv[q] > _buf_ver);
+                        if (cv[30] > _buf_ver)          /* attributes: rows 0-15, 16-29 */
+                                m |= 0x0000FFFFu;
+                        if (cv[31] > _buf_ver)
+                                m |= 0x3FFF0000u;
+                }
+                rows[i] = m;
+        }
+        for (q = 0; q < 4; q++) {
+                uint16_t *d = _map_buf + (q >> 1) * 32 * 64 + (q & 1) * 32;
+                uint32_t m = rows[ls->nt_phys[q]];
+                int row;
+                for (e = 0; e < q && ls->nt_phys[e] != ls->nt_phys[q]; e++) {
+                }
+                for (row = 0; m; row++, m >>= 1, d += 64) {
+                        if (!(m & 1))
+                                continue;
+                        if (e < q && _eq4(_rowp[e][row], _rowp[q][row]))
+                                memcpy(d, _map_buf + (e >> 1) * 32 * 64 + (e & 1) * 32 + row * 64, 64);
+                        else
+                                _draw_row(d, f->ciram + ls->nt_phys[q] * 0x400, row, _rowp[q][row], _rowa[q][row], 0);
+                }
+        }
+        return 1;
+}
+
+static __noinline void
 _build_map(int32_t s, const ppu_frame_t *f, const ppu_line_state_t *ls)
 {
         int q, row, col, i;
@@ -903,6 +961,8 @@ _build_map(int32_t s, const ppu_frame_t *f, const ppu_line_state_t *ls)
                                                     _rowp[q][row], _rowa[q][row], _rowm[q][row]);
                                         _cp4(_map_sig[s].rowp[q][row], _rowp[q][row]);
                                 }
+                if ((changed || nmask) && s == _buf_slot)
+                        _buf_slot = -1;                 /* (its rowp is not _map_buf's any more) */
                 _sig_rows(s);
                 _map_sig[s].ciram_ver = f->ciram_ver;
                 memcpy(_map_sig[s].cver, f->cver, sizeof _map_sig[s].cver);
@@ -910,7 +970,7 @@ _build_map(int32_t s, const ppu_frame_t *f, const ppu_line_state_t *ls)
         }
 
         video_c_full = 1;
-        for (q = 0; q < 4; q++) {
+        if (!_buf_again(f, ls)) for (q = 0; q < 4; q++) {
                 uint16_t *base = m + (q >> 1) * 32 * 64 + (q & 1) * 32;
                 for (row = 0; row < 30; row++) {
                         /* A quadrant showing the same nametable as one drawn before
@@ -953,6 +1013,8 @@ _build_map(int32_t s, const ppu_frame_t *f, const ppu_line_state_t *ls)
                 _map_sig[s].phys[i] = ls->nt_phys[i];
         _map_sig[s].valid = 1;
         _map_sig[s].ntmix = _ntmix;
+        _buf_slot = (_ntmix || _m2frame) ? -1 : s;
+        _buf_ver = f->ciram_ver;
         _sig_m2[s] = (uint8_t)_m2frame;
         scu_dma_transfer_wait(1);
 }
