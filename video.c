@@ -1,0 +1,1562 @@
+/*
+ * video.c - the NES picture on the Saturn's own video hardware.
+ *
+ * VDP2 VRAM (4 x 128 KB banks). Each screen reads its pattern names and
+ * its cells from banks on different VRAM chips (A / B), in access slots
+ * T0-T3, as Sega's own layouts do; T4-T7 are left to the CPU.
+ *   A0  NBG0 cells: one 2 KB block per pattern page of the pool (63 x 2 KB),
+ *       the 64th block is blank. A pool page holds 1 KB of NES CHR (64
+ *       tiles); as 16-colour 8x8 cells that is 64 x 32 bytes.
+ *       Cell number = page * 64 + tile (12 bits: 1-word pattern names).
+ *   B0  NBG0 maps, one per slot: 64x64 cells, 1-word pattern names (8 KB).
+ *       Quarter (q & 1, q >> 1) holds NES nametable q; rows 30-31 of each
+ *       quarter are blank and serve lines with the background turned off.
+ *       Then the line scroll tables, one per slot (240 lines x (X, Y)).
+ *   A1  NBG1 (text) map.
+ *   B1  NBG1 font cells, and the back screen colour.
+ * VDP1 VRAM:
+ *   0x00000  header: system clip, local coordinates (NES x 0 = screen x 32),
+ *            then a "skip and jump" whose target selects the slot's list
+ *   0x01000  one sprite list per slot
+ *   0x10000  sprite characters: the same 2 KB per pool page, 4 bpp
+ *
+ * A frame (slot) goes through: built by the drawing CPU, which links it
+ * into the VDP1 command table straight away -> VDP1 draws it during the
+ * next field (the vblank interrupt notes it as pending) -> shown (at the
+ * vblank after that, VDP2 switches to its map, scroll table and colours,
+ * the moment VDP1's picture of it appears).
+ * A frame that is ready early enough in the field it was emulated in does not
+ * wait for the next one (_draw_now): VDP1 is started by hand, wipes the sprites
+ * it drew at the field's start and draws the new ones, and the frame is shown
+ * at the very next vblank: a field (16.7 ms) sooner.
+ */
+#include <yaul.h>
+#include <string.h>
+
+#include "video.h"
+#include "font8.h"
+/* Code that runs rarely (start-up, text layer, game start/end): compiled for size */
+#define COLD_CODE _Pragma("GCC push_options") _Pragma("GCC optimize (\"Os\")")
+#define COLD_END  _Pragma("GCC pop_options")
+
+
+#define SLOTS        6        /* building, 2 waiting, linked, pending, shown */
+/* Stretch to fill (320 mode): NBG0 zoomed ~1.25x across screen width
+ * (ZMXDN0 = 0xCD00, fractional part 205/256 in bits 15..8) and sprites
+ * scaled proportionally by VDP1 to match pixel-for-pixel. */
+static int _wide;
+#define W_LEFT       0
+#define W_RIGHT      320
+static uint16_t _wx[264 + 1];    /* full width: screen x where NES x starts */
+/* Full width: a sprite at NES x covers 9 or 10 screen pixels, VDP2's
+ * zoom showing one or two of its 8 pixels twice. Stretching a pattern row
+ * is then: keep nibbles 0..a, nibbles a..b moved one nibble right, nibbles
+ * b..7 two (a, b: the doubled pixels). _wm[x]: those three masks. (Constant
+ * shifts only: the SH-2 has no variable shift, and a per-pixel shift was
+ * 4x slower.) */
+static uint32_t _wm[256][3];
+
+#define X_OFFSET     32
+
+#define CELLS        VDP2_VRAM_ADDR(0, 0)
+#define MAP_OFF(s)   ((s) < 4 ? (s) * 0x2000 : (s) == 4 ? 0xA000 : 0xE000)
+#define MAP(s)       VDP2_VRAM_ADDR(2, MAP_OFF(s))
+#define MAP_REG(s)   (32 + MAP_OFF(s) / 0x2000)  /* map address / 8 KB */
+/* Each slot's second map (planes C and D: lines 512 further down use it):
+ * rows shown with other pattern pages than their first line's */
+#define ALT_OFF(s)   (0x10000 + (s) * 0x2000)
+#define ALT(s)       VDP2_VRAM_ADDR(2, ALT_OFF(s))
+#define ALT_REG(s)   (32 + ALT_OFF(s) / 0x2000)
+#define LSTAB(s)     VDP2_VRAM_ADDR(2, (s) < 4 ? 0x8000 + (s) * 0x800 : (s) == 4 ? 0xC000 : 0xC800)
+#define TEXT_MAP     VDP2_VRAM_ADDR(1, 0)
+#define FONT         VDP2_VRAM_ADDR(3, 0)
+#define BACK_SCREEN  VDP2_VRAM_ADDR(3, 0x1FFFE)
+
+#define POOL_MAX     63
+#define BLANK_CHAR   (POOL_MAX * 64)             /* an all-zero cell in A0 */
+#define FONT_CHAR    (0x60000 / 32)              /* cell number of ' ' */
+#define BLACK_CHAR   (FONT_CHAR + 96)
+#define BOXED_CHAR   (FONT_CHAR + 97)            /* font on a black background */
+#define TEXT_PAL     8                           /* CRAM 128-143 */
+/* 1-word pattern name, auxiliary mode 1: palette 4 bits, cell 12 bits (the
+ * upper cell number bits come from the screen's supplement register) */
+#define PND(pal, ch) ((uint16_t)(((uint32_t)(pal) << 12) | ((uint32_t)(ch) & 0xFFF)))
+#define BLANK_PND    PND(0, BLANK_CHAR)
+
+#define V1_HEADER    0x00000
+#define V1_JUMP      0x00040
+#define V1_EMPTY     0x00060
+#define V1_WIPE      0x00080         /* a black rectangle, then on to a slot's list */
+#define V1_LIST(s)   (0x01000 + (s) * 0x900)
+#define V1_CHARS     0x10000
+#define V1_WIDE(s)   (0x30000 + (s) * 0x2000)
+
+
+#define VDP2_REG16(off) (*(volatile uint16_t *)VDP2(off))
+#define VDP1_REG16(off) (*(volatile uint16_t *)VDP1(off))
+
+typedef struct {
+        uint16_t cram[32];           /* 0-15: BG palettes, 16-31: sprites */
+        uint16_t back;
+        uint8_t  left_clip;
+        int16_t  x0, y0, x1, y1;     /* what its sprites cover (y1 < 0: none) */
+        uint16_t lines;              /* time VDP1 needs for them, in scan lines */
+} slot_state_t;
+
+static slot_state_t _slot[SLOTS] __uncached;
+
+/* slot pipeline (see above); written by the drawing CPU and the vblank
+ * interrupt only in the orders described at each use */
+static volatile int32_t _linked __uncached = -1;   /* current VDP1 jump target */
+static volatile int32_t _drawn __uncached = -1;    /* what VDP1 drew last field */
+static volatile int32_t _pending __uncached = -1;  /* drawn, VDP2 not yet switched */
+static volatile int32_t _shown __uncached = -1;
+/* Even pacing (normal mode): every frame carries the field its emulation
+ * started in; VDP1 draws it from field + _delay (so it is on screen one
+ * field later), however early it was ready. A frame that was not ready in
+ * time makes the delay one field longer for good; after a long run of
+ * frames ready a field early, it gets shorter again. So frames reach the
+ * screen at a steady interval even when the work per frame varies.
+ * Delay 0: drawn in the field it started in (_draw_now). A game whose frames
+ * are sometimes too long for that gets there less and less often (_early_need):
+ * every change of the delay is a frame shown twice or not at all.
+ * video_delay_min 1 (disk games): never 0, a field more of input lag, but then a
+ * long frame is seldom late. */
+static volatile uint32_t _field __uncached;         /* vblanks counted here */
+static volatile int32_t _wait[4] __uncached;         /* built frames waiting */
+static volatile uint32_t _due[SLOTS] __uncached;    /* field to draw them from */
+static volatile int32_t _wait_n __uncached;
+static volatile int32_t _delay __uncached = 2;
+static volatile int32_t _early_run __uncached;
+/* (drawing CPU) frames ready early before the delay gets shorter; at delay 0: on
+ * time since the last late one, late ones in a row, all since it got there */
+static int32_t _early_need, _steady, _in_row, _at_zero;
+static volatile int32_t _by_hand __uncached; /* VDP1 was started by hand in this field */
+static volatile uint8_t _plock __uncached;
+volatile uint32_t video_late __uncached, video_skipped __uncached;
+volatile uint32_t video_delay_min __uncached;   /* set before video_game_begin */
+#define DELAY_MIN    ((int32_t)video_delay_min)
+#define DELAY_START  1
+#define DELAY_MAX    2
+#define EARLY_RUN    120             /* 2 s */
+#define EARLY_MOST   3840            /* 64 s */
+#define LATE_APART   600             /* 10 s */
+
+static inline void
+_lock(void)
+{
+        int r;
+        do {
+                __asm__ volatile ("tas.b @%1\n\tmovt %0" : "=r" (r) : "r" (&_plock) : "t", "memory");
+        } while (!r);
+}
+
+static inline void
+_unlock(void)
+{
+        _plock = 0;
+}
+
+/* The vblank's lock, given up after some 3 ms instead of waiting for ever: a
+ * slave that stopped while holding it froze the master inside its vblank
+ * interrupt (nothing else can run there, not even the crash report). */
+volatile uint32_t video_lock_lost;
+static int
+_lock_vblank(void)
+{
+        int r, n = 0;
+        do {
+                __asm__ volatile ("tas.b @%1\n\tmovt %0" : "=r" (r) : "r" (&_plock) : "t", "memory");
+        } while (!r && ++n < 20000);
+        if (!r)
+                video_lock_lost = video_lock_lost + 1;
+        return r;
+}
+
+extern volatile uint32_t video_no_slot;
+/* the crash report's colour: the back screen, and the vblank leaves it */
+static volatile uint8_t _alarm;
+void
+video_alarm(uint16_t rgb)
+{
+        _alarm = 1;
+        *(volatile uint16_t *)VDP2_VRAM_ADDR(3, 0x1FFFE) = rgb;
+}
+
+uint32_t
+video_field(void)
+{
+        return _field;
+}
+
+int
+video_delay(void)
+{
+        return _delay;
+}
+static volatile int32_t _game __uncached;
+static volatile int32_t _clip_shown __uncached = -1;
+volatile uint32_t video_flips __uncached;
+
+static const uint16_t *_rgb;
+static ppu_page_t *_pool;
+static const uint8_t *_pool_mem;
+
+/* drawing CPU only */
+static int32_t _building = -1;
+/* per-frame work counters, shown on the stats overlay (slave side, reset by
+ * video_build: pages uploaded to VRAM, rows of the second map, full rebuild) */
+volatile uint32_t video_c_bg __uncached, video_c_spr __uncached,
+                  video_c_alt __uncached, video_c_full __uncached;
+static uint32_t _uploaded_bg[64];            /* pool page version in VDP2 VRAM */
+static uint32_t _uploaded_spr[64];           /* pool page version in VDP1 VRAM */
+static uint16_t _map_buf[64 * 64] __aligned(16);
+static uint32_t _ls_buf[240 * 2] __aligned(16);
+static uint16_t _list_buf[66 * 16] __aligned(16);
+static struct {
+        uint32_t cver[PPU_NT_PAGES * 32] __attribute__((aligned(4)));   /* version of each
+                                     * 32-byte nametable piece (see _build_map) */
+        uint32_t ciram_ver;
+        uint8_t  phys[4];
+        uint16_t rowp[4][30][4] __attribute__((aligned(4)));
+        uint32_t mrows[4];                           /* rows drawn with a column mask */
+        uint8_t  valid;
+        uint8_t  ntmix;                              /* drawn with per-row nametables */
+} _map_sig[SLOTS];
+
+/* ------------------------------------------------------------------------ */
+/* Text layer                                                               */
+
+COLD_CODE
+static uint16_t
+_text_pnd(int c)
+{
+        if (c == 1)
+                return PND(TEXT_PAL, BLACK_CHAR);
+        if (c < 32 || c > 127)
+                c = '?';
+        return PND(TEXT_PAL, FONT_CHAR + (c - 32));
+}
+
+void
+video_text_grid(const uint8_t grid[TEXT_ROWS][TEXT_COLS])
+{
+        volatile uint16_t *map = (volatile uint16_t *)TEXT_MAP;
+        int r, c;
+
+        for (r = 0; r < TEXT_ROWS; r++)
+                for (c = 0; c < TEXT_COLS; c++)
+                        map[r * 64 + c] = _text_pnd(grid[r][c]);
+}
+
+void
+video_text_line(int row, int col, const char *s)
+{
+        volatile uint16_t *map = (volatile uint16_t *)TEXT_MAP;
+
+        for (; *s && col < TEXT_COLS; s++, col++) {
+                int c = (uint8_t)*s;
+                if (c < 32 || c > 127)
+                        c = '?';
+                map[row * 64 + col] = PND(TEXT_PAL, BOXED_CHAR + (c - 32));
+        }
+}
+
+void
+video_text_clear(int row, int col, int n)
+{
+        volatile uint16_t *map = (volatile uint16_t *)TEXT_MAP;
+
+        for (; n > 0 && col < TEXT_COLS; n--, col++)
+                map[row * 64 + col] = _text_pnd(' ');
+}
+
+static void
+_text_column(int col, int c)
+{
+        volatile uint16_t *map = (volatile uint16_t *)TEXT_MAP;
+        int r;
+
+        for (r = 0; r < TEXT_ROWS; r++)
+                map[r * 64 + col] = _text_pnd(c);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Set-up                                                                   */
+
+static void
+_vdp1_cmd(uint32_t addr, const uint16_t w[16])
+{
+        volatile uint16_t *d = (volatile uint16_t *)VDP1_VRAM(addr);
+        int i;
+        for (i = 0; i < 16; i++)
+                d[i] = w[i];
+}
+
+void
+video_init(const uint16_t *nes_rgb555, ppu_page_t *pool, const uint8_t *pool_mem)
+{
+        int i, j, r;
+
+        _rgb = nes_rgb555;
+        _pool = pool;
+        _pool_mem = pool_mem;
+        for (i = 0; i < 64; i++) {
+                _uploaded_bg[i] = 0xFFFFFFFFu;
+                _uploaded_spr[i] = 0xFFFFFFFFu;
+        }
+
+        const vdp2_vram_ctl_t vram_ctl = {
+                .coeff_table = VDP2_VRAM_CTL_COEFF_TABLE_VRAM,
+                .vram_mode   = VDP2_VRAM_CTL_MODE_PART_BANK_BOTH
+        };
+        vdp2_vram_control_set(&vram_ctl);
+
+#define C_ VDP2_VRAM_CYCP_CPU_RW
+#define X4(v) .t0 = (v), .t1 = (v), .t2 = (v), .t3 = (v)
+        const vdp2_vram_cycp_bank_t a0 = { X4(VDP2_VRAM_CYCP_CHPNDR_NBG0), .t4 = C_, .t5 = C_, .t6 = C_, .t7 = C_ };
+        const vdp2_vram_cycp_bank_t b0 = { X4(VDP2_VRAM_CYCP_PNDR_NBG0),   .t4 = C_, .t5 = C_, .t6 = C_, .t7 = C_ };
+        const vdp2_vram_cycp_bank_t a1 = { X4(VDP2_VRAM_CYCP_PNDR_NBG1),   .t4 = C_, .t5 = C_, .t6 = C_, .t7 = C_ };
+        const vdp2_vram_cycp_bank_t b1 = { X4(VDP2_VRAM_CYCP_CHPNDR_NBG1), .t4 = C_, .t5 = C_, .t6 = C_, .t7 = C_ };
+#undef X4
+#undef C_
+        vdp2_vram_cycp_bank_set(0, &a0);
+        vdp2_vram_cycp_bank_set(1, &a1);
+        vdp2_vram_cycp_bank_set(2, &b0);
+        vdp2_vram_cycp_bank_set(3, &b1);
+
+        const vdp2_scrn_cell_format_t nbg0 = {
+                .scroll_screen = VDP2_SCRN_NBG0,
+                .ccc           = VDP2_SCRN_CCC_PALETTE_16,
+                .char_size     = VDP2_SCRN_CHAR_SIZE_1X1,
+                .pnd_size      = 1,
+                .aux_mode      = VDP2_SCRN_AUX_MODE_1,
+                .plane_size    = VDP2_SCRN_PLANE_SIZE_1X1,
+                .cpd_base      = CELLS,
+                .palette_base  = VDP2_CRAM_MODE_0_OFFSET(0, 0, 0)
+        };
+        const vdp2_scrn_normal_map_t nbg0_map = {
+                .plane_a = MAP(0), .plane_b = MAP(0), .plane_c = MAP(0), .plane_d = MAP(0)
+        };
+        vdp2_scrn_cell_format_set(&nbg0, &nbg0_map);
+
+        const vdp2_scrn_cell_format_t nbg1 = {
+                .scroll_screen = VDP2_SCRN_NBG1,
+                .ccc           = VDP2_SCRN_CCC_PALETTE_16,
+                .char_size     = VDP2_SCRN_CHAR_SIZE_1X1,
+                .pnd_size      = 1,
+                .aux_mode      = VDP2_SCRN_AUX_MODE_1,
+                .plane_size    = VDP2_SCRN_PLANE_SIZE_1X1,
+                .cpd_base      = FONT,
+                .palette_base  = VDP2_CRAM_MODE_0_OFFSET(0, TEXT_PAL, 0)
+        };
+        const vdp2_scrn_normal_map_t nbg1_map = {
+                .plane_a = TEXT_MAP, .plane_b = TEXT_MAP, .plane_c = TEXT_MAP, .plane_d = TEXT_MAP
+        };
+        vdp2_scrn_cell_format_set(&nbg1, &nbg1_map);
+
+        const vdp2_scrn_ls_format_t ls = {
+                .scroll_screen = VDP2_SCRN_NBG0,
+                .table_base    = LSTAB(0),
+                .interval      = 0,
+                .type          = VDP2_SCRN_LS_TYPE_HORZ | VDP2_SCRN_LS_TYPE_VERT
+        };
+        vdp2_scrn_ls_set(&ls);
+
+        vdp2_scrn_priority_set(VDP2_SCRN_NBG0, 4);
+        vdp2_scrn_priority_set(VDP2_SCRN_NBG1, 7);
+        vdp2_sprite_priority_set(0, 5);              /* NES sprites in front */
+        vdp2_sprite_priority_set(1, 3);              /* NES sprites behind the BG */
+        vdp2_sprite_priority_set(2, 0);
+        vdp2_sprite_priority_set(3, 0);
+        vdp2_scrn_display_set(VDP2_SCRN_DISPTP_NBG1);
+        vdp2_scrn_back_color_set(BACK_SCREEN, RGB1555(1, 0, 0, 0));
+
+        /* Font cells: 96 characters (colour 1 where set), then a solid
+         * black cell (colour 2). Glyph bits are LSB = leftmost pixel. */
+        {
+                volatile uint32_t *d = (volatile uint32_t *)FONT;
+                for (i = 0; i < 96; i++) {
+                        for (r = 0; r < 8; r++) {
+                                const uint8_t bits = font8[i][r];
+                                uint32_t w = 0;
+                                for (j = 0; j < 8; j++)
+                                        w = (w << 4) | (((bits >> j) & 1) ? 1u : 0u);
+                                *d++ = w;
+                        }
+                }
+                for (r = 0; r < 8; r++)
+                        *d++ = 0x22222222u;
+                /* the same font on black, for text over the game picture */
+                for (i = 0; i < 96; i++) {
+                        for (r = 0; r < 8; r++) {
+                                const uint8_t bits = font8[i][r];
+                                uint32_t w = 0;
+                                for (j = 0; j < 8; j++)
+                                        w = (w << 4) | (((bits >> j) & 1) ? 1u : 2u);
+                                *d++ = w;
+                        }
+                }
+        }
+        {
+                volatile uint32_t *b = (volatile uint32_t *)(CELLS + BLANK_CHAR * 32);
+                for (i = 0; i < 8; i++)
+                        b[i] = 0;
+        }
+        *(volatile uint16_t *)VDP2_CRAM_MODE_0_OFFSET(0, TEXT_PAL, 1) = RGB1555(1, 31, 31, 31).raw;
+        *(volatile uint16_t *)VDP2_CRAM_MODE_0_OFFSET(0, TEXT_PAL, 2) = RGB1555(1, 0, 0, 0).raw;
+
+        /* Empty text map and NBG0 maps */
+        {
+                volatile uint16_t *t = (volatile uint16_t *)TEXT_MAP;
+                for (i = 0; i < 64 * 64; i++)
+                        t[i] = _text_pnd(' ');
+                for (j = 0; j < SLOTS; j++) {
+                        volatile uint16_t *m = (volatile uint16_t *)MAP(j);
+                        for (i = 0; i < 64 * 64; i++)
+                                m[i] = BLANK_PND;
+                }
+        }
+
+        /* VDP1: 16-bit frame buffer, sprite type 0 (2 priority bits, 11-bit
+         * colour), erased every frame; draws the command table from the top
+         * at every frame change. */
+        {
+                const vdp1_env_t env = {
+                        .bpp          = VDP1_ENV_BPP_16,
+                        .rotation     = VDP1_ENV_ROTATION_0,
+                        .hdtv         = VDP1_ENV_HDTV_OFF,
+                        .color_mode   = VDP1_ENV_COLOR_MODE_PALETTE,
+                        .sprite_type  = 0,
+                        .erase_color  = RGB1555(0, 0, 0, 0),
+                        .erase_points = { { 0, 0 }, { 319, 239 } }
+                };
+                vdp1_env_set(&env);
+        }
+        {
+                const uint16_t sysclip[16] = { 0x0009, 0, 0, 0, 0, 0, 0, 0, 0, 0, 351, 239, 0, 0, 0, 0 };
+                const uint16_t local[16]   = { 0x000A, 0, 0, 0, 0, 0, X_OFFSET, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+                const uint16_t jump[16]    = { 0x5000, V1_EMPTY >> 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+                const uint16_t end[16]     = { 0x8000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+                /* polygon of colour 0 (drawn, not transparent), then jump */
+                const uint16_t wipe[16]    = { 0x1004, V1_EMPTY >> 3, 0x00C0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+                _vdp1_cmd(V1_HEADER, sysclip);
+                _vdp1_cmd(V1_HEADER + 0x20, local);
+                _vdp1_cmd(V1_JUMP, jump);
+                _vdp1_cmd(V1_EMPTY, end);
+                _vdp1_cmd(V1_WIPE, wipe);
+                for (i = 0; i < SLOTS; i++)
+                        _vdp1_cmd(V1_LIST(i), end);
+        }
+        VDP1_REG16(0x02) = 0x0000;                   /* FBCR: automatic change + erase */
+        VDP1_REG16(0x04) = 0x0002;                   /* PTMR: draw at each frame change */
+}
+
+/* ------------------------------------------------------------------------ */
+/* Game mode                                                                */
+
+void
+video_set_wide(int on)
+{
+        uint32_t x;
+        for (x = 0; x < sizeof _wx / sizeof _wx[0]; x++)
+                _wx[x] = (uint16_t)(((x * 0x10000u) + 0xCCFFu) / 0xCD00u); /* exact inverse of ZMXDN0 = 0xCD00 */
+        for (x = 0; x < 256u; x++) {
+                const uint32_t s0 = _wx[x];
+                const uint32_t w = _wx[x + 8u] - s0;
+                uint32_t k, seen = 0, dup[2] = { 8u, 8u }, nd = 0;
+                for (k = 0; k < w; k++) {
+                        const uint32_t t = (((s0 + k) * 0xCD00u) >> 16) - x;
+                        if (seen & (1u << t)) {
+                                if (nd < 2u)
+                                        dup[nd++] = t;
+                        }
+                        seen |= 1u << t;
+                }
+                {
+                        const uint32_t a = dup[0] > 7u ? 7u : dup[0], b = dup[1];
+                        _wm[x][0] = 0xFFFFFFFFu << (4u * (7u - a));
+                        _wm[x][1] = (a == 0u ? 0xFFFFFFFFu : (0xFFFFFFFFu >> (4u * a))) &
+                                    (b > 7u ? 0xFFFFFFFFu : (0xFFFFFFFFu << (4u * (7u - b))));
+                        _wm[x][2] = b > 7u ? 0u : (0xFFFFFFFFu >> (4u * b));
+                }
+        }
+        _wide = on != 0;
+}
+
+void
+video_game_begin(void)
+{
+        int c;
+
+        _alarm = 0;
+        for (c = 0; c < TEXT_COLS; c++)
+                _text_column(c, (!_wide && (c < 4 || c >= 36)) ? 1 : ' ');
+        /* NBG0 X coordinate increment: 1.0 in 4:3, 205/256 (0xCD00 in bits 15..8) stretched */
+        VDP2_REG16(0x078) = _wide ? 0 : 1;           /* ZMXIN0 */
+        VDP2_REG16(0x07A) = _wide ? 0xCD00 : 0;      /* ZMXDN0 */
+        /* window 0: the left edge (x in units of 1/2); window 1 (full
+         * width): the right edge. Inside them NBG0 and sprites are hidden. */
+        VDP2_REG16(0x0C0) = 0;                       /* WPSX0 */
+        VDP2_REG16(0x0C2) = 0;                       /* WPSY0 */
+        VDP2_REG16(0x0C4) = 9 << 1;                  /* WPEX0 */
+        VDP2_REG16(0x0C6) = 239;                     /* WPEY0 */
+        VDP2_REG16(0x0C8) = W_RIGHT << 1;            /* WPSX1 */
+        VDP2_REG16(0x0CA) = 0;
+        VDP2_REG16(0x0CC) = 359 << 1;                /* WPEX1 */
+        VDP2_REG16(0x0CE) = 239;
+        VDP2_REG16(0x0D0) = 0;                       /* WCTLA: NBG0 W0, W1 */
+        VDP2_REG16(0x0D4) = 0;                       /* WCTLC: sprites W0, W1 */
+        /* VDP1 local coordinates: NES x 0 at screen x 32, or 0 */
+        *(volatile uint16_t *)VDP1_VRAM(V1_HEADER + 0x20 + 12) = _wide ? 0 : X_OFFSET;
+        /* A new game reuses pool pages and slots: forget what VRAM holds. */
+        for (c = 0; c < 64; c++) {
+                _uploaded_bg[c] = 0xFFFFFFFFu;
+                _uploaded_spr[c] = 0xFFFFFFFFu;
+        }
+        for (c = 0; c < SLOTS; c++)
+                _map_sig[c].valid = 0;
+        _linked = _drawn = _pending = _shown = -1;
+        _wait_n = 0;
+        _delay = DELAY_START;           /* (the start is the heaviest part of most games) */
+        _early_run = 0;
+        _early_need = EARLY_RUN;
+        _steady = _in_row = _at_zero = 0;
+        _by_hand = 0;
+        _plock = 0;
+        video_late = video_skipped = 0;
+        _building = -1;
+        _clip_shown = 0;
+        VDP1_REG16(0x04) = 0x0002;      /* PTMR: draw at each frame change */
+        _game = 1;
+        VDP2_REG16(0x020) = 0x0003;                  /* BGON: NBG0 + NBG1 */
+}
+
+void
+video_game_end(void)
+{
+        _game = 0;
+        *(volatile uint16_t *)VDP1_VRAM(V1_JUMP + 2) = V1_EMPTY >> 3;
+        VDP1_REG16(0x04) = 0x0002;              /* PTMR: draw at each frame change */
+        VDP2_REG16(0x020) = 0x0002;                  /* BGON: NBG1 only */
+        *(volatile uint16_t *)BACK_SCREEN = 0;
+
+}
+COLD_END
+
+/* ------------------------------------------------------------------------ */
+/* Drawing CPU                                                              */
+
+static inline uint32_t
+_page_index(const uint8_t *dp)
+{
+        return (uint32_t)(dp - _pool_mem) / PPU_PAGE_BYTES;
+}
+
+/* Copy a pool page (64 tiles, already 4 bpp cells) into VDP2 or VDP1 VRAM
+ * (by the CPU: copying it by SCU DMA gave a green screen on a real Saturn). */
+static void
+_upload_vram(volatile uint32_t *dst, uint32_t idx)
+{
+        const uint32_t *src = (const uint32_t *)((uintptr_t)(_pool_mem + idx * PPU_PAGE_BYTES) | 0x20000000UL);
+        int i;
+
+        for (i = 0; i < 512; i += 8) {
+                dst[i]     = src[i];
+                dst[i + 1] = src[i + 1];
+                dst[i + 2] = src[i + 2];
+                dst[i + 3] = src[i + 3];
+                dst[i + 4] = src[i + 4];
+                dst[i + 5] = src[i + 5];
+                dst[i + 6] = src[i + 6];
+                dst[i + 7] = src[i + 7];
+        }
+}
+
+static uint32_t
+_need_page_bg(const uint8_t *dp)
+{
+        const uint32_t idx = _page_index(dp);
+        const uint32_t ver = _pool[idx].created ^ ((uint32_t)_pool[idx].key << 8);
+        if (_uploaded_bg[idx] != ver) {
+                _upload_vram((volatile uint32_t *)(CELLS + idx * 2048), idx);
+                _uploaded_bg[idx] = ver;
+                video_c_bg++;
+        }
+        return idx;
+}
+
+static uint32_t
+_need_page_spr(const uint8_t *dp)
+{
+        const uint32_t idx = _page_index(dp);
+        const uint32_t ver = _pool[idx].created ^ ((uint32_t)_pool[idx].key << 8);
+        if (_uploaded_spr[idx] != ver) {
+                _upload_vram((volatile uint32_t *)VDP1_VRAM(V1_CHARS + idx * 2048), idx);
+                _uploaded_spr[idx] = ver;
+                video_c_spr++;
+        }
+        return idx;
+}
+
+static int32_t _pick_slot(void);
+
+int
+video_slot_free(void)
+{
+        return _wait_n < 4 && _pick_slot() >= 0;
+}
+
+static int32_t
+_pick_slot(void)
+{
+        int32_t l, p, s, i, k, found = -1;
+        _lock();
+        l = _linked; p = _pending; s = _shown;
+        for (i = 0; i < SLOTS; i++) {
+                if (i == l || i == p || i == s)
+                        continue;
+                for (k = 0; k < _wait_n; k++)
+                        if (_wait[k] == i)
+                                break;
+                if (k == _wait_n) {
+                        found = i;
+                        break;
+                }
+        }
+        _unlock();
+        return found;
+}
+
+/* Pattern pages of the background, per nametable row of each of the map's
+ * four quadrants: a game may switch banks partway down the screen (a
+ * status bar, or a split that moves). A row takes the pages of the first
+ * line showing it. A later line that shows the same row with other pages
+ * is drawn from the slot's second map (planes C and D), whose rows are
+ * drawn with such lines' pages: the line scrolls 512 further down. */
+static uint16_t _rowp[4][30][4] __aligned(4), _rowp2[4][30][4] __aligned(4);
+/* MMC2/4: a row's columns drawn from the background's other bank: those
+ * pages, and the columns (bit per column) */
+static uint16_t _rowa[4][30][4] __aligned(4), _rowa2[4][30][4] __aligned(4);
+static uint32_t _rowm[4][30], _rowm2[4][30];
+static int _m2frame;                    /* some row has such columns */
+static uint8_t _sig_m2[SLOTS];          /* the slot's map was drawn with some */
+static uint8_t _rowseen2[4][30];
+/* lines drawn from the second map's row (a run of lines that fits neither
+ * map takes the row over from a single line: a row shown three ways in one
+ * frame, Esper Dream 2's status bar) */
+static uint8_t _alt_n[4][30];
+static uint8_t _linealt[240];
+static uint8_t _line_src[240];          /* recorded line index for each scanline */
+static uint16_t _line_v[240];           /* loopy v for each scanline */
+static uint8_t _has_alt;                /* 1 if any row uses the second map */
+/* The nametable page (0-1 CIRAM, 2-3 ROM, J.Y.) each row is drawn from: the
+ * first line showing it decides, like the pattern pages. A frame with rows
+ * from other pages than the reference line's (a ROM nametable for the
+ * playfield under a CIRAM status bar: Power Rangers III) is built whole. */
+static uint8_t _rown[4][30], _rown2[4][30];
+static uint8_t _ntmix;
+
+static inline int
+_eq4(const uint16_t *a, const uint16_t *b)
+{
+        const uint32_t *x = (const uint32_t *)a;
+        const uint32_t *y = (const uint32_t *)b;
+        return x[0] == y[0] && x[1] == y[1];
+}
+
+static inline void
+_cp4(uint16_t *d, const uint16_t *s)
+{
+        uint32_t *x = (uint32_t *)d;
+        const uint32_t *y = (const uint32_t *)s;
+        x[0] = y[0];
+        x[1] = y[1];
+}
+
+static void
+_draw_row(uint16_t *d, const uint8_t *nt, int row, const uint16_t *pages,
+          const uint16_t *alt, uint32_t m)
+{
+        const uint8_t *t = nt + row * 32;
+        const uint8_t *at = nt + 0x3C0 + (row >> 2) * 8;
+#ifndef PPU_NO_M2
+        if (m) {
+                const int ash = (row & 2) << 1;
+                int col;
+                for (col = 0; col < 32; col++) {
+                        const uint32_t tile = t[col];
+                        const uint32_t pal = (at[col >> 2] >> (ash | (col & 2))) & 3;
+                        const uint16_t *pg = ((m >> col) & 1) ? alt : pages;
+                        d[col] = PND(pal, pg[tile >> 6] * 64 + (tile & 63));
+                }
+                return;
+        }
+#endif
+        {
+                const uint32_t pt[4] = {
+                        (uint32_t)pages[0] << 6, (uint32_t)pages[1] << 6,
+                        (uint32_t)pages[2] << 6, (uint32_t)pages[3] << 6
+                };
+                const int bot = row & 2;
+                int g;
+                (void)alt; (void)m;
+                for (g = 0; g < 8; g++, t += 4, d += 4) {
+                        const uint32_t a = bot ? (uint32_t)(at[g] >> 4) : (uint32_t)at[g];
+                        const uint32_t pal0 = (a & 3u) << 12;
+                        const uint32_t pal1 = ((a >> 2) & 3u) << 12;
+                        const uint32_t t0 = t[0], t1 = t[1], t2 = t[2], t3 = t[3];
+                        d[0] = (uint16_t)(pal0 | ((pt[t0 >> 6] + (t0 & 63u)) & 0xFFFu));
+                        d[1] = (uint16_t)(pal0 | ((pt[t1 >> 6] + (t1 & 63u)) & 0xFFFu));
+                        d[2] = (uint16_t)(pal1 | ((pt[t2 >> 6] + (t2 & 63u)) & 0xFFFu));
+                        d[3] = (uint16_t)(pal1 | ((pt[t3 >> 6] + (t3 & 63u)) & 0xFFFu));
+                }
+        }
+}
+
+static void
+_draw_row_v(volatile uint16_t *d, const uint8_t *nt, int row, const uint16_t *pages,
+            const uint16_t *alt, uint32_t m)
+{
+        const uint8_t *t = nt + row * 32;
+        const uint8_t *at = nt + 0x3C0 + (row >> 2) * 8;
+        const int ash = (row & 2) << 1;
+        int col;
+        for (col = 0; col < 32; col++) {
+                const uint32_t tile = t[col];
+                const uint32_t pal = (at[col >> 2] >> (ash | (col & 2))) & 3;
+#ifdef PPU_NO_M2
+                (void)alt; (void)m;
+                d[col] = PND(pal, pages[tile >> 6] * 64 + (tile & 63));
+#else
+                const uint16_t *pg = ((m >> col) & 1) ? alt : pages;
+                d[col] = PND(pal, pg[tile >> 6] * 64 + (tile & 63));
+#endif
+        }
+}
+
+/* Record which rows of the slot's map were drawn with a column mask (MMC2/4:
+ * some columns from the other bank); the next frame redraws those rows whole. */
+static void
+_sig_rows(int32_t s)
+{
+        int q, row;
+        for (q = 0; q < 4; q++) {
+                uint32_t b = 0;
+                for (row = 0; row < 30; row++)
+                        if (_rowm[q][row])
+                                b |= 1u << row;
+                _map_sig[s].mrows[q] = b;
+        }
+}
+
+static void
+_build_map(int32_t s, const ppu_frame_t *f, const ppu_line_state_t *ls)
+{
+        int q, row, col, i;
+        uint16_t *m = _map_buf;
+        int same = _map_sig[s].valid;
+        uint8_t diff_q[4], diff_r[4];
+        uint8_t chg[16];                        /* written 32-byte ciram pieces */
+        int changed = 0, nchg = 0, nmask = 0;
+
+        if (_ntmix || _map_sig[s].ntmix)
+                same = 0;
+        for (i = 0; i < 4 && same; i++)
+                if (_map_sig[s].phys[i] != ls->nt_phys[i])
+                        same = 0;
+        if (same) {
+                /* Many rows with other pages (a game animating its tiles
+                 * by switching banks): build the whole map in RAM and DMA
+                 * it, which is far quicker than writing VRAM entry by entry
+                 * (the CPU waits for VDP2's access slots on every write). */
+                for (q = 0; q < 4 && changed <= 4; q++) {
+                        for (row = 0; row < 30; row++) {
+                                if (_rowm[q][row] || ((_map_sig[s].mrows[q] >> row) & 1u)) {
+                                        /* mixed banks: this row is redrawn whole
+                                         * below, so its cells are covered */
+                                        if (++nmask > 8) {
+                                                changed = 5;    /* rebuild all instead */
+                                                break;
+                                        }
+                                        continue;
+                                }
+                                if (!_eq4(_map_sig[s].rowp[q][row], _rowp[q][row])) {
+                                        if (changed < 4) {
+                                                diff_q[changed] = (uint8_t)q;
+                                                diff_r[changed] = (uint8_t)row;
+                                        }
+                                        changed++;
+                                        if (changed > 4)
+                                                break;
+                                }
+                        }
+                }
+                if (changed > 4)
+                        same = 0;
+        }
+        if (same && _map_sig[s].ciram_ver != f->ciram_ver) {
+                /* Which 32-byte pieces of the nametables were written since
+                 * this slot's map was built? Each write raises the version of
+                 * its piece, so this is exact and needs 32 bytes per piece
+                 * instead of a whole ciram copy per slot. */
+                const uint32_t cv = _map_sig[s].ciram_ver;
+                int c;
+                for (c = 0; c < PPU_NT_PAGES * 32; c++) {
+                        if (f->cver[c] <= cv)
+                                continue;
+                        if (nchg >= 16) {
+                                same = 0;               /* new screen: rebuild */
+                                break;
+                        }
+                        chg[nchg++] = (uint8_t)c;
+                }
+        }
+        if (same) {
+                /* Rows to write straight into VRAM, each entry waiting for VDP2:
+                 * a piece of attribute bytes is 15 rows of each quadrant showing
+                 * its page. A game that scrolls writes them every few frames (all
+                 * 120 rows with one nametable on four quadrants); built in RAM
+                 * and sent by DMA, the whole map costs less than that. */
+                int w = changed, k;
+                for (i = 0; i < nchg; i++) {
+                        k = (chg[i] & 31) >= 30 ? 15 : 1;
+                        for (q = 0; q < 4; q++)
+                                if (ls->nt_phys[q] == chg[i] >> 5)
+                                        w += k;
+                }
+                if (w > 24)
+                        same = 0;
+        }
+        if (same) {
+                /* Same layout: rewrite only the recorded changed rows and
+                 * the written nametable rows straight into the slot's map. */
+                volatile uint16_t *vm = (volatile uint16_t *)MAP(s);
+                for (i = 0; i < changed; i++) {
+                        q = diff_q[i];
+                        row = diff_r[i];
+                        _draw_row_v(vm + (q >> 1) * 32 * 64 + (q & 1) * 32 + row * 64,
+                                    f->ciram + ls->nt_phys[q] * 0x400, row,
+                                    _rowp[q][row], _rowa[q][row], 0);
+                        _cp4(_map_sig[s].rowp[q][row], _rowp[q][row]);
+                }
+                for (i = 0; i < nchg; i++) {
+                        const int page = chg[i] >> 5;   /* nametable page */
+                        const int c = chg[i] & 31;      /* one 32-byte piece */
+                        int r0, r1, r;
+                        /* pieces 30-31 hold the attribute bytes: they cover
+                         * rows 0-15 and 16-29 of that nametable page */
+                        if (c == 30) {
+                                r0 = 0; r1 = 15;
+                        } else if (c == 31) {
+                                r0 = 16; r1 = 29;
+                        } else {
+                                r0 = r1 = c;
+                        }
+                        for (q = 0; q < 4; q++) {
+                                if (ls->nt_phys[q] != page)
+                                        continue;
+                                for (r = r0; r <= r1; r++) {
+                                        if (_rowm[q][r] || ((_map_sig[s].mrows[q] >> r) & 1u))
+                                                continue;       /* whole row below */
+                                        _draw_row_v(vm + (q >> 1) * 32 * 64 + (q & 1) * 32 + r * 64,
+                                                    f->ciram + page * 0x400, r,
+                                                    _rowp[q][r], _rowa[q][r], 0);
+                                        _cp4(_map_sig[s].rowp[q][r], _rowp[q][r]);
+                                }
+                        }
+                }
+                /* rows with mixed banks (and rows that had them last frame,
+                 * whose mask is now 0) are written again as whole rows */
+                for (q = 0; q < 4; q++)
+                        for (row = 0; row < 30; row++)
+                                if (_rowm[q][row] || ((_map_sig[s].mrows[q] >> row) & 1u)) {
+                                        _draw_row_v(vm + (q >> 1) * 32 * 64 + (q & 1) * 32 + row * 64,
+                                                    f->ciram + ls->nt_phys[q] * 0x400, row,
+                                                    _rowp[q][row], _rowa[q][row], _rowm[q][row]);
+                                        _cp4(_map_sig[s].rowp[q][row], _rowp[q][row]);
+                                }
+                _sig_rows(s);
+                _map_sig[s].ciram_ver = f->ciram_ver;
+                memcpy(_map_sig[s].cver, f->cver, sizeof _map_sig[s].cver);
+                return;
+        }
+
+        video_c_full = 1;
+        for (q = 0; q < 4; q++) {
+                uint16_t *base = m + (q >> 1) * 32 * 64 + (q & 1) * 32;
+                for (row = 0; row < 30; row++) {
+                        /* A quadrant showing the same nametable as one drawn before
+                         * (mirroring: two of four, one screen: three of four), with
+                         * the same pages in this row: the same 32 entries, copied. */
+                        int e;
+                        for (e = 0; e < q; e++)
+                                if (_rown[e][row] == _rown[q][row] && _rowm[e][row] == _rowm[q][row] &&
+                                    _eq4(_rowp[e][row], _rowp[q][row]) &&
+                                    (!_rowm[q][row] || _eq4(_rowa[e][row], _rowa[q][row])))
+                                        break;
+                        if (e < q) {
+                                uint32_t *d = (uint32_t *)(base + row * 64);
+                                const uint32_t *c = (const uint32_t *)(m + (e >> 1) * 32 * 64 + (e & 1) * 32 + row * 64);
+                                for (col = 0; col < 16; col += 4) {
+                                        d[col] = c[col];
+                                        d[col + 1] = c[col + 1];
+                                        d[col + 2] = c[col + 2];
+                                        d[col + 3] = c[col + 3];
+                                }
+                                continue;
+                        }
+                        _draw_row(base + row * 64, f->ciram + _rown[q][row] * 0x400, row,
+                                  _rowp[q][row], _rowa[q][row], _rowm[q][row]);
+                }
+                for (row = 30; row < 32; row++)
+                        for (col = 0; col < 32; col++)
+                                base[row * 64 + col] = BLANK_PND;
+        }
+        /* SCU DMA levels 1 and 2 move at most 4 KB per transfer; overlap
+         * the second 4 KB transfer with updating _map_sig[s]. */
+        scu_dma_transfer(1, (void *)MAP(s), (const uint8_t *)m, 4096);
+        memcpy(_map_sig[s].cver, f->cver, sizeof _map_sig[s].cver);
+        _map_sig[s].ciram_ver = f->ciram_ver;
+        scu_dma_transfer_wait(1);
+        scu_dma_transfer(1, (void *)(MAP(s) + 4096), (const uint8_t *)m + 4096, 4096);
+        memcpy(_map_sig[s].rowp, _rowp, sizeof _rowp);
+        _sig_rows(s);
+        for (i = 0; i < 4; i++)
+                _map_sig[s].phys[i] = ls->nt_phys[i];
+        _map_sig[s].valid = 1;
+        _map_sig[s].ntmix = _ntmix;
+        _sig_m2[s] = (uint8_t)_m2frame;
+        scu_dma_transfer_wait(1);
+}
+
+/* Which pages each nametable row is drawn with, and which lines use the
+ * other copy of their rows. */
+static uint8_t _rowseen[4][30];
+
+static inline int
+_row_fits(int q, int row, const uint16_t *p, const uint16_t *a, uint32_t m)
+{
+#ifdef PPU_NO_M2
+        (void)a; (void)m;
+        return !_rowseen[q][row] || _eq4(_rowp[q][row], p);
+#else
+        return !_rowseen[q][row] || (_eq4(_rowp[q][row], p) &&
+            _rowm[q][row] == m && (!m || _eq4(_rowa[q][row], a)));
+#endif
+}
+
+static inline void
+_row_take(int q, int row, const uint16_t *p, const uint16_t *a, uint32_t m)
+{
+        if (!_rowseen[q][row]) {
+                _rowseen[q][row] = 1;
+                _cp4(_rowp[q][row], p);
+#ifdef PPU_NO_M2
+                (void)a; (void)m;
+#else
+                _cp4(_rowa[q][row], a);
+                _rowm[q][row] = m;
+#endif
+        }
+}
+
+static inline int
+_row_fits2(int q, int row, const uint16_t *p, const uint16_t *a, uint32_t m)
+{
+#ifdef PPU_NO_M2
+        (void)a; (void)m;
+        return !_rowseen2[q][row] || _eq4(_rowp2[q][row], p);
+#else
+        return !_rowseen2[q][row] || (_eq4(_rowp2[q][row], p) &&
+            _rowm2[q][row] == m && (!m || _eq4(_rowa2[q][row], a)));
+#endif
+}
+
+static inline void
+_row_take2(int q, int row, const uint16_t *p, const uint16_t *a, uint32_t m)
+{
+        if (!_rowseen2[q][row]) {
+                _rowseen2[q][row] = 1;
+                _cp4(_rowp2[q][row], p);
+#ifdef PPU_NO_M2
+                (void)a; (void)m;
+#else
+                _cp4(_rowa2[q][row], a);
+                _rowm2[q][row] = m;
+#endif
+                _has_alt = 1;
+        }
+}
+
+static void
+_row_pages(const ppu_frame_t *f, const ppu_line_state_t *bg)
+{
+        const uint8_t *last[4] = { 0, 0, 0, 0 };
+        uint16_t p[4] __aligned(4) = { 0, 0, 0, 0 };
+        const ppu_line_state_t *prev_l = NULL;
+        int line, i, q, row;
+        int prev_q = -1, prev_row = -1, prev_nb = -1;
+        uint8_t prev_alt = 0;
+        int left = 0;                   /* lines still to come of the last row seen */
+
+        memset(_rowseen, 0, sizeof _rowseen);
+        memset(_rowseen2, 0, sizeof _rowseen2);
+        memset(_alt_n, 0, sizeof _alt_n);
+        for (q = 0; q < 4; q++)
+                for (row = 0; row < 30; row++)
+                        _rown[q][row] = _rown2[q][row] = bg->nt_phys[q];
+        _ntmix = 0;
+#ifndef PPU_NO_M2
+        if (f->m2_count || _m2frame) {
+                memset(_rowm, 0, sizeof _rowm);
+                memset(_rowm2, 0, sizeof _rowm2);
+        }
+#endif
+        _m2frame = 0;
+        _has_alt = 0;
+        for (line = 0; line < 240; line++) {
+                const ppu_line_state_t *l = &f->line[_line_src[line]];
+                const uint16_t v = _line_v[line];
+                int nb;
+                /* the next line of the same row, from the same record: as the one
+                 * before (what the test below row == prev_row does, sooner) */
+                if (left > 0 && !f->rec[line]) {
+                        left--;
+                        _linealt[line] = prev_alt;
+                        if (prev_alt && _alt_n[prev_q][prev_row] < 255)
+                                _alt_n[prev_q][prev_row]++;
+                        continue;
+                }
+                left = 0;
+                _linealt[line] = 0;
+                if (!(l->mask & 0x08) && l != bg)
+                        continue;
+                if (l != prev_l) {
+                        const int bs = (l->ctrl & 0x10) ? 4 : 0;
+                        prev_l = l;
+                        prev_row = -1;
+                        if (l->dp[bs] != last[0] || l->dp[bs + 1] != last[1] ||
+                            l->dp[bs + 2] != last[2] || l->dp[bs + 3] != last[3]) {
+                                for (i = 0; i < 4; i++) {
+                                        last[i] = l->dp[bs + i];
+                                        p[i] = (uint16_t)_need_page_bg(last[i]);
+                                }
+                                if (l == bg) {
+                                        /* rows no line shows: the first pages */
+                                        for (q = 0; q < 4; q++)
+                                                for (row = 0; row < 30; row++)
+                                                        _cp4(_rowp[q][row], p);
+                                }
+                        }
+                }
+                if (!(l->mask & 0x08))
+                        continue;
+                q = (int)((v >> 10) & 3);
+                row = (int)((v >> 5) & 31);
+                if (row >= 30)
+                        continue;
+                /* the line also shows the next quadrant when scrolled */
+                nb = ((v & 31) | l->x) != 0;
+                /* the lines after it show the same row, unless this is the
+                 * first line of a record whose v and t differ horizontally
+                 * (a $2006 write: the next lines take t's nametable and
+                 * column, Battletoads' planet) */
+                left = ((v ^ l->t) & 0x041F) ? 0 : 7 - (int)((v >> 12) & 7);
+                if (row == prev_row && q == prev_q && nb == prev_nb) {
+                        _linealt[line] = prev_alt;
+                        if (prev_alt && _alt_n[q][row] < 255)
+                                _alt_n[q][row]++;
+                        continue;
+                }
+                prev_q = q;
+                prev_row = row;
+                prev_nb = nb;
+                prev_alt = 0;
+                {
+                        uint16_t a[4] __aligned(4) = { 0, 0, 0, 0 };
+                        const uint32_t m0 = f->m2_count ? LS_FE(l, 0) : 0u;
+                        const uint32_t m1 = f->m2_count ? LS_FE(l, 1) : 0u;
+#ifndef PPU_NO_M2
+                        if (m0 | m1) {          /* MMC2/4 */
+                                const int bs = (l->ctrl & 0x10) ? 4 : 0;
+                                const uint8_t *const *alt = f->m2[l->mset & 7][bs >> 2][l->mset >> 7];
+                                for (i = 0; i < 4; i++)
+                                        a[i] = (uint16_t)_need_page_bg(alt[i]);
+                                _m2frame = 1;
+                        }
+#endif
+                        const uint8_t ph = l->nt_phys[q], ph1 = l->nt_phys[q ^ 1];
+                        const int fit1 = _row_fits(q, row, p, a, m0) &&
+                                         (!_rowseen[q][row] || _rown[q][row] == ph) &&
+                                         (!nb || (_row_fits(q ^ 1, row, p, a, m1) &&
+                                                  (!_rowseen[q ^ 1][row] || _rown[q ^ 1][row] == ph1)));
+                        int fit2 = _row_fits2(q, row, p, a, m0) &&
+                                         (!_rowseen2[q][row] || _rown2[q][row] == ph) &&
+                                         (!nb || (_row_fits2(q ^ 1, row, p, a, m1) &&
+                                                  (!_rowseen2[q ^ 1][row] || _rown2[q ^ 1][row] == ph1)));
+                        if (ph != bg->nt_phys[q] || (nb && ph1 != bg->nt_phys[q ^ 1]))
+                                _ntmix = 1;
+                        if (!fit1 && !fit2 && _alt_n[q][row] < 2 &&
+                            (!nb || _alt_n[q ^ 1][row] < 2)) {
+                                /* both maps taken: the second map's single
+                                 * line gives the row up to this run */
+                                _rowseen2[q][row] = 0;
+                                if (nb)
+                                        _rowseen2[q ^ 1][row] = 0;
+                                fit2 = 1;
+                        }
+                        if (!fit1 && fit2) {
+                                if (_alt_n[q][row] < 255)
+                                        _alt_n[q][row]++;
+                                if (!_rowseen2[q][row])
+                                        _rown2[q][row] = ph;
+                                _row_take2(q, row, p, a, m0);
+                                if (nb) {
+                                        if (!_rowseen2[q ^ 1][row])
+                                                _rown2[q ^ 1][row] = ph1;
+                                        _row_take2(q ^ 1, row, p, a, m1);
+                                }
+                                _linealt[line] = 1;
+                                prev_alt = 1;
+                                continue;
+                        }
+                        if (!_rowseen[q][row])
+                                _rown[q][row] = ph;
+                        _row_take(q, row, p, a, m0);
+                        if (nb) {
+                                if (!_rowseen[q ^ 1][row])
+                                        _rown[q ^ 1][row] = ph1;
+                                _row_take(q ^ 1, row, p, a, m1);
+                        }
+                }
+        }
+}
+
+void
+video_build(const ppu_frame_t *f)
+{
+        const int32_t s = _pick_slot();
+        const ppu_line_state_t *bg = NULL;
+        slot_state_t *st;
+        uint16_t *cmd = _list_buf;
+        int i, line, n = 0;
+
+        if (s < 0) {                            /* (the caller saw one free) */
+                video_no_slot = video_no_slot + 1;
+                _building = -1;
+                return;
+        }
+        st = &_slot[s];
+        _building = s;
+        video_c_bg = video_c_spr = video_c_alt = video_c_full = 0;
+
+        /* Resolve each scanline's recorded state and loopy v without copying
+         * full 44-byte ppu_line_state_t structs (keeps the slave cache hot). */
+        {
+                const ppu_line_state_t *cur = &f->line[0];
+                uint16_t cur_v = cur->v;
+                int cur_idx = 0;
+                for (line = 0; line < 240; line++) {
+                        if (f->rec[line]) {
+                                cur = &f->line[line];
+                                cur_v = cur->v;
+                                cur_idx = line;
+                        } else if (cur->mask) {
+                                uint16_t v = incr_y_v(cur_v);
+                                cur_v = (uint16_t)((v & ~0x041F) | (cur->t & 0x041F));
+                        }
+                        _line_src[line] = (uint8_t)cur_idx;
+                        _line_v[line] = cur_v;
+                        if (bg == NULL && (cur->mask & 0x08))
+                                bg = cur;
+                }
+        }
+        if (bg == NULL)
+                bg = &f->line[0];
+        _row_pages(f, bg);
+        _build_map(s, f, bg);
+        if (_has_alt) {
+                /* the second map: only the rows lines take from it */
+                volatile uint16_t *am = (volatile uint16_t *)ALT(s);
+                int q, row;
+                for (q = 0; q < 4; q++)
+                        for (row = 0; row < 30; row++)
+                                if (_rowseen2[q][row]) {
+                                        video_c_alt++;
+                                        _draw_row_v(am + (q >> 1) * 32 * 64 + (q & 1) * 32 + row * 64,
+                                                    f->ciram + _rown2[q][row] * 0x400, row,
+                                                    _rowp2[q][row], _rowa2[q][row], _rowm2[q][row]);
+                                }
+        }
+
+        /* Per-line scroll: X and Y of every line in the 512x512 map. */
+        {
+                const uint32_t xoff = _wide ? 0u : X_OFFSET;
+                uint32_t py = 0, px = 0;
+                int run = 0;
+                for (line = 0; line < 240; line++) {
+                        const ppu_line_state_t *l = &f->line[_line_src[line]];
+                        uint32_t x, y;
+                        if (l->mask & 0x08) {
+                                /* a line that goes on from the one before: one row
+                                 * further down, the same x (v was only counted up),
+                                 * except where v wraps (rows 29 and 31), and after
+                                 * the first line of a record whose v differs from
+                                 * t horizontally (the next lines take t's) */
+                                if (run && !f->rec[line] && (py & 255u) != 239u && (py & 255u) != 255u) {
+                                        x = px;
+                                        y = py + 1;
+                                } else {
+                                        const uint32_t v = _line_v[line];
+                                        x = ((v >> 10) & 1) * 256 + (v & 31) * 8 + l->x;
+                                        y = ((v >> 11) & 1) * 256 + ((v >> 5) & 31) * 8 + ((v >> 12) & 7);
+                                        run = !((v ^ l->t) & 0x041F);
+                                }
+                                px = x;
+                                py = y;
+                                if (_linealt[line])
+                                        y += 512;           /* the second map */
+                        } else {
+                                run = 0;
+                                x = 0;
+                                y = 240 + (line & 15);                /* blank rows */
+                        }
+                        _ls_buf[line * 2] = ((x - xoff) & 0x7FF) << 16;
+                        _ls_buf[line * 2 + 1] = (y & 0x7FF) << 16;
+                }
+        }
+        scu_dma_transfer(1, (void *)LSTAB(s), _ls_buf, sizeof(_ls_buf));
+
+        /* Sprites, lowest priority (highest index) first. */
+        {
+                const int h = (f->spr_ctrl & 0x20) ? 16 : 8;
+                int x0 = 999, y0 = 999, x1 = -1, y1 = -1;
+                for (i = 63; i >= 0; i--) {
+                        const uint8_t *o = f->oam + i * 4;
+                        const int y = o[0] + 1;
+                        const ppu_line_state_t *l;
+                        uint32_t tile, slot, idx;
+                        uint16_t *c;
+                        if (y >= 240)
+                                continue;
+                        l = &f->line[_line_src[y]];
+                        if (!(l->mask & 0x10))
+                                continue;
+                        {
+                                int sy, sh = h;
+                                if (h == 16) {
+                                        tile = o[1] & 0xFE;
+                                        slot = (o[1] & 1) * 4 + (tile >> 6);
+                                } else {
+                                        tile = o[1];
+                                        slot = ((l->ctrl & 0x08) ? 4 : 0) + (tile >> 6);   /* (the table at the sprite's line: Mito Koumon switches it below the map) */
+                                }
+                                {
+                                        const uint8_t *const dp0 = ppu_line_spr(f, l)[slot];
+                                        const int ye = y + h - 1 < 240 ? y + h - 1 : 239;
+                                        /* no line record inside the sprite: the same state on all its lines */
+                                        for (sy = _line_src[ye] == _line_src[y] ? 240 : y + 1; sy < y + h && sy < 240; sy++) {
+                                                const ppu_line_state_t *ls = &f->line[_line_src[sy]];
+                                                if (!(ls->mask & 0x10) || ppu_line_spr(f, ls)[slot] != dp0) {
+                                                        sh = sy - y;
+                                                        break;
+                                                }
+                                        }
+                                }
+                                c = cmd + n * 16;
+                                c[1] = 0;
+                                c[2] = 0x0080;                       /* 4 bpp bank, no end codes */
+                                c[3] = (uint16_t)(((o[2] & 0x20) ? 0x4000 : 0) | (64 + (o[2] & 3) * 16));
+                                if (_wide) {
+                                        const uint32_t sx = o[3];
+                                        const uint32_t ma = _wm[sx][0], mb = _wm[sx][1], mc = _wm[sx][2];
+                                        const uint32_t pidx = _page_index(ppu_line_spr(f, l)[slot]);
+                                        const uint32_t *src = (const uint32_t *)((uintptr_t)(_pool_mem + pidx * PPU_PAGE_BYTES + (tile & 63u) * 32u) | 0x20000000UL);
+                                        const uint32_t waddr = V1_WIDE(s) + (uint32_t)n * 128u;
+                                        volatile uint32_t *dst = (volatile uint32_t *)VDP1_VRAM(waddr);
+                                        const int hflip = (o[2] & 0x40) != 0;
+                                        int r;
+                                        if ((o[2] & 0x80) && sh < h)
+                                                src += (uint32_t)(h - sh);
+                                        for (r = 0; r < sh; r++) {
+                                                uint32_t row = src[r];
+                                                if (row == 0u) {
+                                                        dst[0] = 0u;
+                                                        dst[1] = 0u;
+                                                } else {
+                                                        if (hflip) {    /* nibble order reversed */
+                                                                row = ((row >> 4) & 0x0F0F0F0Fu) | ((row & 0x0F0F0F0Fu) << 4);
+                                                                row = __builtin_bswap32(row);
+                                                        }
+                                                        dst[0] = (row & ma) | ((row & mb) >> 4) | ((row & mc) >> 8);
+                                                        dst[1] = ((row & mb & 0xFu) << 28) | ((row & mc & 0xFFu) << 24);
+                                                }
+                                                dst += 2;
+                                        }
+                                        c[0] = (uint16_t)((o[2] & 0x80) ? 0x20 : 0); /* normal unscaled sprite, H-flip baked in */
+                                        c[4] = (uint16_t)(waddr >> 3);
+                                        c[5] = (uint16_t)((2 << 8) | sh);            /* 16 px wide (9-10 active + transparent pad) */
+                                        c[6] = _wx[sx];
+                                        c[7] = (uint16_t)y;
+                                } else {
+                                        idx = _need_page_spr(ppu_line_spr(f, l)[slot]);
+                                        c[0] = (uint16_t)(((o[2] & 0x40) ? 0x10 : 0) | ((o[2] & 0x80) ? 0x20 : 0));
+                                        {
+                                                uint32_t caddr = V1_CHARS + idx * 2048 + (tile & 63) * 32;
+                                                if ((o[2] & 0x80) && sh < h)
+                                                        caddr += (uint32_t)(h - sh) * 4u;
+                                                c[4] = (uint16_t)(caddr >> 3);
+                                        }
+                                        c[5] = (uint16_t)((1 << 8) | sh);
+                                        c[6] = o[3];
+                                        c[7] = (uint16_t)y;
+                                }
+                                {
+                                        const int x = (int16_t)c[6];
+                                        if (x < x0) x0 = x;
+                                        if (x > x1) x1 = x;
+                                        if (y < y0) y0 = y;
+                                        if (y + sh > y1) y1 = y + sh;
+                                }
+                                n++;
+                        }
+                }
+                st->x0 = (int16_t)x0;
+                st->y0 = (int16_t)y0;
+                st->x1 = (int16_t)(x1 + (_wide ? 15 : 7));
+                st->y1 = (int16_t)(y1 - 1);
+                /* about 1,700 pixels a line; a sprite is at most 16 x 16 and some 70
+                 * clocks to set up */
+                st->lines = (uint16_t)(n / 4 + 2);
+                cmd[n * 16] = 0x8000;
+                scu_dma_transfer_wait(1);
+
+                scu_dma_transfer(1, (void *)VDP1_VRAM(V1_LIST(s)), cmd, (uint32_t)(n + 1) * 32);
+        }
+
+        /* Colours (with $2001 grayscale + R/G/B emphasis) */
+        {
+                const uint8_t mask = bg->mask;
+                const uint8_t cmask = (mask & 0x01) ? 0x30u : 0x3Fu;
+                /* $2001 bits 5-7 (emphasis) pick one of 8 palettes, each
+                 * decoded from the 2C02's attenuated signal */
+                const uint16_t *rgb = _rgb + (uint32_t)(mask >> 5) * 64u;
+                for (i = 0; i < 16; i++) {
+                        st->cram[i] = rgb[f->palette[(i >> 2) * 4 + (i & 3)] & cmask];
+                        st->cram[16 + i] = rgb[f->palette[16 + (i >> 2) * 4 + (i & 3)] & cmask];
+                }
+                st->back = rgb[f->palette[0] & cmask];
+        }
+        st->left_clip = (uint8_t)((~bg->mask >> 1) & 3u);
+        scu_dma_transfer_wait(1);
+}
+
+/* the scan line being shown: 0-239, or more in the vertical blank */
+static uint32_t
+_scan_line(void)
+{
+        (void)VDP2_REG16(0x002);                     /* EXTEN: reading it latches the counters */
+        return VDP2_REG16(0x00A) & 0x1FFu;           /* VCNT */
+}
+
+/* Can VDP1 wipe its picture and draw slot s before the next vblank? It must
+ * be done with what it drew at the field's start. */
+static int
+_time_to_draw(int32_t s)
+{
+        const int32_t l = _linked;
+        uint32_t need = _slot[s].lines + 6u, at, k;
+
+        if (l >= 0 && _slot[l].y1 >= 0)              /* (1.2 clocks a pixel, 10 more a line) */
+                need += (uint32_t)(_slot[l].y1 - _slot[l].y0 + 1) *
+                    (uint32_t)(_slot[l].x1 - _slot[l].x0 + 10) / 1400u + 1u;
+        at = _scan_line();
+        for (k = 0; k < 20000u && at >= 240u; k++)   /* (just after the vblank: let it draw) */
+                at = _scan_line();
+        for (; at < 16u && !(VDP1_REG16(0x10) & 2); at = _scan_line()) {
+        }
+        return at + need < 240u && (VDP1_REG16(0x10) & 2);   /* EDSR: CEF, the list's end was read */
+}
+
+/* Slot b on screen from the next vblank on (called with the lock held) */
+static void
+_draw_now(int32_t b)
+{
+        const int32_t l = _linked;
+        uint32_t to = V1_LIST(b);
+
+        if (_pending >= 0)
+                video_skipped = video_skipped + 1;   /* (the delay just got shorter) */
+        if (l >= 0 && _slot[l].y1 >= 0) {
+                volatile uint16_t *c = (volatile uint16_t *)VDP1_VRAM(V1_WIPE);
+                c[1] = (uint16_t)(to >> 3);
+                c[6] = c[12] = (uint16_t)_slot[l].x0;        /* A, D: left */
+                c[8] = c[10] = (uint16_t)_slot[l].x1;        /* B, C: right */
+                c[7] = c[9] = (uint16_t)_slot[l].y0;         /* A, B: top */
+                c[11] = c[13] = (uint16_t)_slot[l].y1;       /* C, D: bottom */
+                to = V1_WIPE;
+        }
+        *(volatile uint16_t *)VDP1_VRAM(V1_JUMP + 2) = (uint16_t)(to >> 3);
+        (void)*(volatile uint16_t *)VDP1_VRAM(V1_JUMP + 2);  /* (written before VDP1 starts) */
+        VDP1_REG16(0x04) = 0x0001;                   /* PTMR: draw now */
+        _linked = b;
+        _pending = b;
+        _drawn = b;
+        _by_hand = 1;
+}
+
+volatile uint32_t video_no_slot;
+void
+video_publish_at(uint32_t field)
+{
+        const int32_t b = _building;
+        const uint32_t f0 = _field;
+        int32_t k, now = 0;
+
+        if (b < 0)
+                return;
+        /* k: fields from now to the one this frame is due in. Only a frame due in
+         * this very field is drawn by hand: at delay 0 all of them; later on one
+         * that would else be late. With time for that a field early, it could
+         * have done with a shorter delay. */
+        k = (int32_t)(field + (uint32_t)_delay - f0);
+        if (k == 0 || (k == 1 && _delay > DELAY_MIN))
+                now = _wait_n == 0 && _time_to_draw(b);
+        _lock();
+        if (_field != f0)                            /* (a vblank has passed meanwhile) */
+                now = 0;
+        k = (int32_t)(field + (uint32_t)_delay - _field);
+        if (k < 0 || (k == 0 && !now)) {
+                if (_delay == 0) {
+                        /* One long frame (a screen that loads) is shown late and the
+                         * next ones are on time again: a longer delay would cost the
+                         * same, one frame shown twice and one left out. Only when it
+                         * happens again and again, or many in a row, is it worth it. */
+                        if (_steady >= LATE_APART)
+                                _in_row = 0;
+                        else if (_steady >= 8)
+                                _in_row++;   /* (one by one: the third) */
+                        if (++_in_row > 4) {
+                                _delay = 1;
+                                if (_at_zero >= 4 * _early_need)
+                                        _early_need = EARLY_RUN;
+                                else if (_early_need < EARLY_MOST)
+                                        _early_need *= 2;
+                        }
+                } else if (_delay < DELAY_MAX) {
+                        _delay = _delay + 1;
+                }
+                _steady = 0;
+                video_late = video_late + 1;
+                _early_run = 0;
+                now = 0;
+        } else if (_delay > DELAY_MIN && (k > 1 || (k == 1 && now))) {
+                _early_run = _early_run + 1;
+                if (_early_run >= (_delay > 1 ? EARLY_RUN : _early_need)) {
+                        _delay = _delay - 1;
+                        _early_run = 0;
+                        _steady = LATE_APART;
+                        _at_zero = 0;
+                }
+        } else {
+                _early_run = 0;
+                _steady++;
+                _at_zero++;
+        }
+        _due[b] = field + (uint32_t)_delay;
+        if (now && _due[b] == _field) {
+                _draw_now(b);
+        } else {
+                _wait[_wait_n] = b;
+                _wait_n = _wait_n + 1;
+        }
+        _building = -1;
+        _unlock();
+}
+
+/* ------------------------------------------------------------------------ */
+/* VBLANK-IN                                                                */
+
+void
+video_vblank(void)
+{
+        _field = _field + 1;
+        if (!_game)
+                return;
+        if (!_lock_vblank())
+                return;
+
+        /* VDP1 draws by itself again at the field's start: the same list, until
+         * a newer one is there (its frame buffers change every field) */
+        if (_by_hand) {
+                _by_hand = 0;
+                *(volatile uint16_t *)VDP1_VRAM(V1_JUMP + 2) = (uint16_t)(V1_LIST(_linked) >> 3);
+                VDP1_REG16(0x04) = 0x0002;
+        }
+
+        /* The frame VDP1 drew during the last field is now on screen: switch
+         * VDP2 to the same frame. */
+        if (_pending >= 0) {
+                const int32_t s = _pending;
+                const slot_state_t *st = &_slot[s];
+                volatile uint16_t *cram = (volatile uint16_t *)VDP2_CRAM_MODE_0_OFFSET(0, 0, 0);
+                const uint32_t ls = LSTAB(s);
+                const uint16_t mp = (uint16_t)(MAP_REG(s) | (MAP_REG(s) << 8));
+                const uint16_t ap = (uint16_t)(ALT_REG(s) | (ALT_REG(s) << 8));
+                int p, i;
+
+                for (p = 0; p < 4; p++) {
+                        for (i = 1; i < 4; i++) {
+                                cram[p * 16 + i] = st->cram[p * 4 + i];
+                                cram[64 + p * 16 + i] = st->cram[16 + p * 4 + i];
+                        }
+                }
+                if (!_alarm)
+                        *(volatile uint16_t *)BACK_SCREEN = st->back;
+                VDP2_REG16(0x040) = mp;                       /* MPABN0 */
+                VDP2_REG16(0x042) = ap;                       /* MPCDN0: second map */
+                VDP2_REG16(0x0A0) = (uint16_t)((ls >> 17) & 7);   /* LSTA0U */
+                VDP2_REG16(0x0A2) = (uint16_t)((ls >> 1) & 0xFFFF);
+                if (st->left_clip != _clip_shown) {
+                        if (_wide) {
+                                /* window 0 grows over NES x 0-7: NBG0 and
+                                 * sprites hidden there (the back screen,
+                                 * the NES backdrop colour, shows) */
+                                /* NES x 0-7 is screen x 0-9: window 0 */
+                                VDP2_REG16(0x0D0) = (st->left_clip & 1) ? 0x0002 : 0; /* WCTLA: NBG0 W0 */
+                                VDP2_REG16(0x0D4) = (st->left_clip & 2) ? 0x0200 : 0; /* WCTLC: sprite W0 */
+                        } else {
+                                _text_column(4, st->left_clip ? 1 : ' ');
+                        }
+                        _clip_shown = st->left_clip;
+                }
+                _shown = s;
+                _pending = -1;
+                video_flips++;
+        }
+
+        /* Link the next due frame now (during VBlank, before VDP1 starts
+         * drawing at VBLANK-OUT) and mark it _pending so VDP2 switches to
+         * the exact same slot at the next VBlank. */
+        if (_wait_n > 0 && (int32_t)(_due[_wait[0]] - _field) <= 0) {
+                int32_t h;
+                for (;;) {
+                        int k;
+                        h = _wait[0];
+                        for (k = 1; k < _wait_n; k++)
+                                _wait[k - 1] = _wait[k];
+                        _wait_n = _wait_n - 1;
+                        if (_wait_n > 0 && (int32_t)(_due[_wait[0]] - _field) <= 0) {
+                                video_skipped = video_skipped + 1;
+                                continue;
+                        }
+                        break;
+                }
+                *(volatile uint16_t *)VDP1_VRAM(V1_JUMP + 2) = (uint16_t)(V1_LIST(h) >> 3);
+                _linked = h;
+                _pending = h;
+                _drawn = h;
+        }
+        _unlock();
+}

@@ -1,0 +1,35 @@
+/* save.h - battery RAM save format (compressed) and save names */
+#ifndef SATURNES_SAVE_H
+#define SATURNES_SAVE_H
+#include <stdint.h>
+
+#define SAVE_RAM_BYTES  0x2000
+#define SAVE_MAX_PACKED (SAVE_RAM_BYTES + SAVE_RAM_BYTES / 128 + 16)
+#define SAVE_PREFIX     "NES"
+
+/* Backup memory file name for a game: "NES" + up to 6 letters/digits of the
+ * name + 2 hex digits of a hash, e.g. "NESZELDAI73". out: 12 bytes. */
+void     save_file_name(char *out, const char *game_name);
+
+/* Many games keep copies of ROM data in battery RAM (Zelda keeps its maps
+ * there), so the packer can refer to the PRG ROM instead of storing those
+ * bytes. Call save_index() once per loaded game (it indexes the ROM), then
+ * save_pack()/save_unpack() with the same ROM. */
+void     save_index(const uint8_t *rom, uint32_t rom_size);
+/* Memory for the packer's tables (4-byte aligned), set once before use. */
+#define  SAVE_WORK_BYTES (7 * SAVE_RAM_BYTES + 2 * 16384)
+void     save_work(void *mem);
+/* Returns the packed length. The first pack after save_index(), or with
+ * thorough set, searches the whole ROM (~0.5 s on the Saturn); later ones
+ * reuse what it found and take a few milliseconds. */
+uint32_t save_pack(const uint8_t *ram, uint8_t *out, int thorough);
+/* returns 0 if the data was valid and has been unpacked into ram */
+int      save_unpack(const uint8_t *in, uint32_t len, uint8_t *ram);
+
+/* General-purpose packing for save states (LZ77): out needs len + len / 8
+ * + 8 bytes; work: 8 KB (2-byte aligned). Unpack returns the unpacked
+ * length, or 0 if the data is not valid or would exceed max. */
+uint32_t state_pack(const uint8_t *in, uint32_t len, uint8_t *out, void *work);
+uint32_t state_unpack(const uint8_t *in, uint32_t len, uint8_t *out, uint32_t max);
+
+#endif

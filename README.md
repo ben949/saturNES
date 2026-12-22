@@ -1,0 +1,73 @@
+saturNES is an NES emulator for the Sega Saturn, which contains a good amount of mapper support, including certain bootleg mappers (Super Mario World, Donkey Kong Country 4.)
+This emulator was created with a combination of AI models, those being DeepSeek, Gemini 4 Neon, and Claude Opus 5.5. The large majority of the work was done by Claude Opus 5.5, followed by Gemini, then a minute amount of DeepSeek.
+This emulator is only tested on a SAROO with the 16 MB expansion. There are modes this emulator has to utilize all other expansion carts, along with no expansion cart,  and could possibly work on a CD-R. This has not been tested though.
+
+If you want to build this emulator, you will need to install libyaul (https://github.com/yaul-org/libyaul), along with xorriso, a C compiler (gcc for example) and Python 3. 
+No games are included, so, you will need to make a "roms" folder in the same directory as the Makefile (project root) and put your .nes ROMs in there.
+Once all of this is done, you just need to run "source ~/.yaul.env (or wherever your yaul environment file is)" and "make" in the project root, and it will make a saturNES directory which contains the bin/cue for your SAROO, which you just put in the SAROO/ISO folder on your SD card, assuming your SAROO is fully set up. Enjoy!
+
+## Mapper support
+
+"Played on console" means a game on that board was played on a real Saturn; the others pass the emulator's board tests but have not been tried with a game.
+
+| Mapper | Board | Played on console | Not implemented |
+|---|---|---|---|
+| 0 | NROM | ✓ | |
+| 1, 155 | MMC1, MMC1A | ✓ | PRG RAM enable; 16/32 KB PRG RAM (SOROM, SXROM, SZROM) |
+| 2 | UxROM | ✓ | |
+| 3 | CNROM | ✓ | |
+| 4 | MMC3 (incl. four-screen) | ✓ | MMC6 |
+| 5 | MMC5 | ✓ | Extended attributes, vertical split, PCM channel, PRG RAM at $8000–$DFFF |
+| 7 | AxROM | ✓ | |
+| 9, 10 | MMC2, MMC4 | ✓ | |
+| 11 | Color Dreams | ✓ | |
+| 16, 153, 159 | Bandai FCG / LZ93D50 (EEPROM, RAM) | ✓ | |
+| 18 | Jaleco SS88006 | | Speech chip |
+| 19, 210 | Namco 163 (sound), 175, 340 | ✓ (19) | 163: RAM write protect |
+| 21, 22, 23, 25 | Konami VRC2, VRC4 | ✓ | WRAM enable bit |
+| 24, 26 | Konami VRC6 (sound) | ✓ | Banking modes 1–3, ROM nametables |
+| 32 | Irem G-101 | ✓ | |
+| 33, 48 | Taito TC0190, TC0690 | ✓ | |
+| 34 | BNROM, NINA-001 | ✓ | |
+| 37, 47 | MMC3 multicarts | | |
+| 64 | Tengen RAMBO-1 | ✓ | |
+| 65 | Irem H3001 | ✓ | |
+| 66 | GxROM | ✓ | |
+| 67 | Sunsoft-3 | | |
+| 68 | Sunsoft-4 | ✓ | RAM enable |
+| 69 | Sunsoft FME-7 | ✓ | Sunsoft 5B sound (Gimmick!) |
+| 70, 152 | Bandai | ✓ | |
+| 71 | Camerica | ✓ | |
+| 72, 92 | Jaleco JF-17, JF-19 | | Speech chip |
+| 73 | Konami VRC3 | ✓ | |
+| 74, 245 | MMC3 with CHR RAM (Chinese) | | |
+| 75 | Konami VRC1 | | |
+| 76, 88, 95, 154 | Namco 108 variants | ✓ (76, 95, 154) | |
+| 78 | Irem / Jaleco | ✓ | |
+| 79, 113, 146 | NINA-03/06, Sachen | | |
+| 80, 207, 82 | Taito X1-005, X1-017 | | RAM enable; 82's IRQ |
+| 85 | Konami VRC7 (FM sound) | ✓ | RAM enable, sound test register |
+| 86 | Jaleco JF-13 | | Speech chip |
+| 87 | Jaleco | ✓ | |
+| 89, 93, 140, 184 | Sunsoft-2, Jaleco, Sunsoft-1 | ✓ | |
+| 90, 209, 211 | J.Y. Company | ✓ | CPU-write IRQ source, $C007, jumpers at $5000 |
+| 94, 180 | UN1ROM, UNROM (AND) | ✓ | |
+| 97 | Irem TAM-S1 | | |
+| 116 | Hummer Team (bootleg) | ✓ | |
+| 118, 119 | TxSROM, TQROM | ✓ (118) | |
+| 185 | CNROM with copy protection | | Seicross (J) needs a NES 2.0 header (submapper 4) |
+| 206 | Namco 108 (incl. four-screen) | ✓ | |
+| 232 | Camerica Quattro | | |
+
+### Not supported
+
+| Mapper | What | Why |
+|---|---|---|
+| 13, 30 | CPROM, UNROM 512 | 16–32 KB CHR RAM: no room |
+| 20 | Famicom Disk System | Not implemented |
+| 77 | Napoleon Senki | Not implemented |
+| 99, 105 | VS. System, NES-EVENT | Arcade/competition hardware |
+| 157 | Bandai Datach | Barcode reader |
+| 191, 192, 194, 195 | Chinese MMC3 variants | RAM banks undocumented |
+| 228 | Action 52 | 1.5 MB across three chips |
+| — | Most discrete pirate multicarts | |

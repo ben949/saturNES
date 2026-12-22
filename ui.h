@@ -1,0 +1,37 @@
+/* ui.h - plain text screens on a 40x30 character grid */
+#ifndef SATURNES_UI_H
+#define SATURNES_UI_H
+#include <stdint.h>
+
+#define UI_COLS 40
+#define UI_ROWS 30
+
+typedef struct {
+    uint8_t grid[UI_ROWS][UI_COLS];   /* characters; ' ' = empty */
+} ui_target_t;
+
+typedef struct {
+    const char *const *names;
+    const uint8_t *has_save;       /* may be NULL */
+    int count, cursor;
+    const char *message;           /* or NULL */
+    const char *hint;              /* a line about the game under the cursor, or NULL */
+} ui_menu_t;
+
+typedef struct {
+    const char *const *names;
+    const uint16_t *blocks;
+    int count, cursor;
+    int confirm;
+    uint32_t free_blocks;
+    const char *device;            /* "internal" / "cartridge" */
+    const char *message;
+} ui_saves_t;
+
+void ui_text(ui_target_t *t, int col, int row, const char *s);
+void ui_draw_menu(ui_target_t *t, const ui_menu_t *m);
+void ui_draw_saves(ui_target_t *t, const ui_saves_t *s);
+void ui_draw_status(ui_target_t *t, const char *title, const char *line);
+void ui_format_uint(char *out, uint32_t v);
+
+#endif

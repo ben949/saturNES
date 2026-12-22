@@ -1,0 +1,30 @@
+# Game files: copyrighted, never upload them
+roms/
+*.nes
+*.fds
+*.rom
+cd/GAMES.PAK
+
+# Build output (make recreates all of it)
+build/
+cd/A.BIN
+saturNES/
+out/
+snd/*.o
+snd/*.elf
+snd/driver.bin
+
+# Backups, assistant files, caches
+Claude outputs/
+.cloud-attachments/
+.freebuff/
+audio-tracks/
+__pycache__/
+*.pyc
+
+# Save files from the console
+SS_SAVE.BIN
+
+# Test kit (holds save states; kept in Claude outputs/)
+tools/saturnes-testkit.zip
+cd/

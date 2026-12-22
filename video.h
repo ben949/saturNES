@@ -1,0 +1,55 @@
+/* video.h - the NES picture drawn by the Saturn's video chips.
+ *
+ * Background: VDP2 NBG0, 16-colour 8x8 cells, one 64x64-cell map holding
+ * the four NES nametables (one per 32x32 quarter), with a per-line scroll
+ * table giving every line its own X and Y (fine scrolling, split screens).
+ * Sprites: VDP1, one normal-sprite command per NES sprite.
+ * Text (menus, borders, the stats overlay): VDP2 NBG1, 8x8 font, on top.
+ */
+#ifndef SATURNES_VIDEO_H
+#define SATURNES_VIDEO_H
+
+#include <stdint.h>
+#include "ppu.h"
+
+#define TEXT_COLS 40
+#define TEXT_ROWS 30
+
+/* Once, at start-up (before vdp2_sync). */
+/* nes_rgb555: [emphasis 0-7][64] */
+void video_init(const uint16_t *nes_rgb555, ppu_page_t *pool, const uint8_t *pool_mem);
+
+/* Menus: a 40x30 character grid. */
+void video_text_grid(const uint8_t grid[TEXT_ROWS][TEXT_COLS]);
+void video_text_line(int row, int col, const char *s);   /* on black, direct */
+void video_text_clear(int row, int col, int n);
+
+/* Full width (the NES picture stretched across the 4:3 screen) or not;
+ * taken up at the next video_game_begin. */
+void video_set_wide(int on);
+
+/* Game mode on/off (master, with the drawing CPU idle). */
+void video_game_begin(void);
+void video_game_end(void);
+
+/* Drawing CPU: turn one snapshot into VDP data. video_slot_wait() must
+ * return true first (no frame waiting to be shown). */
+int  video_slot_free(void);
+void video_build(const ppu_frame_t *f);
+/* Publish the frame whose emulation started in `field`
+ * (video_field() then): shown at an even pace. */
+void video_publish_at(uint32_t field);
+uint32_t video_field(void);
+int video_delay(void);                  /* fields from frame start to drawing (0: on screen at the next vblank) */
+extern volatile uint32_t video_late, video_skipped;   /* (stats) */
+extern volatile uint32_t video_delay_min;   /* 1: show every frame a field later than it could be (steadier) */
+
+/* Master, VBLANK-IN interrupt. */
+void video_vblank(void);
+/* crash report: lock given up in the vblank, frames with no slot; the back screen colour */
+extern volatile uint32_t video_lock_lost, video_no_slot;
+void video_alarm(uint16_t rgb);
+
+extern volatile uint32_t video_flips;   /* frames shown */
+
+#endif
