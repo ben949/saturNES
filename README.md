@@ -7,6 +7,8 @@ No games are included, so, you will need to make a "roms" folder in the same dir
 For Famicom Disk System games, put the .fds files in "roms" too, and the Disk System BIOS (8 KB) in a "bios" folder next to it, named "disksys.rom".
 Once all of this is done, you just need to run "source ~/.yaul.env (or wherever your yaul environment file is)" and "make" in the project root, and it will make a saturNES directory which contains the bin/cue for your SAROO, which you just put in the SAROO/ISO folder on your SD card, assuming your SAROO is fully set up. Enjoy!
 
+DISCLAIMER: This emulator has not been thorougly tested even on hardware, and emulator support (Yabause, Ymir) is not guarenteed. If you find a bug, make an issue so it can be fixed. 
+
 ## Controls
 
 | Saturn pad | Does |
