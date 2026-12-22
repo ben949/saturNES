@@ -956,12 +956,18 @@ static const uint8_t *sprite_row(const uint8_t *const *dp, const uint8_t *o, int
 #ifdef PPU_PAGE_4BPP
 #pragma GCC push_options
 #pragma GCC optimize ("Os")
+/* The background's row (8 pixels, 4 bits each) at tile column tx of the line with address v */
+static inline uint32_t bg_row(const ppu_t *p, uint32_t v, uint32_t tx)
+{
+    const uint32_t tile = p->nt[((v >> 10) & 3u) ^ ((tx >> 5) & 1u)][(v & 0x3E0u) + (tx & 31u)];
+    return ((const uint32_t *)p->dpage[((p->ctrl & 0x10) >> 2) + (tile >> 6)])[(tile & 63u) * 8u + ((v >> 12) & 7u)];
+}
+
 static __attribute__((noinline)) int sprite0_hit(const ppu_t *p, int line)
 {
     const uint8_t *o = p->oam;
-    uint16_t v = p->v;
-    int fine_y = (v >> 12) & 7, cx = v & 31, cy = (v >> 5) & 31, ns = (v >> 10) & 3;
-    int bg_slot = (p->ctrl & 0x10) ? 4 : 0;
+    const uint32_t v = p->v;
+    const int cx = v & 31;
     int k, x, h = (p->ctrl & 0x20) ? 16 : 8, row = line - (o[0] + 1), stile;
     uint32_t sw, bg, pos, tx;
 
@@ -982,25 +988,28 @@ static __attribute__((noinline)) int sprite0_hit(const ppu_t *p, int line)
 
     /* the background's 8 pixels there, from at most two tiles */
     x = o[3];
-    bg = 0;
     pos = (uint32_t)(p->x + x);
     tx = (uint32_t)cx + (pos >> 3);
-    for (k = 0; k < 2; k++, tx++) {
-        const uint32_t tile = p->nt[ns ^ (int)((tx >> 5) & 1u)][(uint32_t)cy * 32u + (tx & 31u)];
-        uint32_t w = ((const uint32_t *)p->dpage[bg_slot + (int)(tile >> 6)])[(tile & 63u) * 8u + (uint32_t)fine_y];
-        if (k == 0) {
-            bg = w;
-            pos &= 7u;
-        } else
-            for (; pos; pos--, w <<= 4)
-                bg = (bg << 4) | (w >> 28);
+    bg = bg_row(p, v, tx);
+    pos &= 7u;
+    if (pos) {
+        uint32_t w = bg_row(p, v, tx + 1u);
+        do {
+            bg = (bg << 4) | (w >> 28);
+            w <<= 4;
+        } while (--pos);
     }
-    for (; bg && x < 255; x++, bg <<= 4) {   /* (no hit at x = 255) */
-        const uint32_t c = (o[2] & 0x40) ? sw & 15u : sw >> 28;
-        if (c && (bg >> 28) && (x >= 8 || (p->mask & 0x06) == 0x06))   /* (left-edge clipping) */
+    if (o[2] & 0x40)                         /* flipped */
+        for (tx = sw, k = 0; k < 8; k++, tx >>= 4)
+            sw = (sw << 4) | (tx & 15u);
+    /* one bit for each pixel that is not transparent, in both */
+    bg |= bg >> 1;
+    bg |= bg >> 2;
+    sw |= sw >> 1;
+    sw |= sw >> 2;
+    for (sw &= bg & 0x11111111u; sw && x < 255; x++, sw <<= 4)       /* (no hit at x = 255) */
+        if ((sw >> 28) && (x >= 8 || (p->mask & 0x06) == 0x06))      /* (left-edge clipping) */
             return x;
-        sw = (o[2] & 0x40) ? sw >> 4 : sw << 4;
-    }
     return -1;
 }
 #pragma GCC pop_options
@@ -1137,6 +1146,7 @@ int ppu_begin_line(ppu_t *p, int line)
     return sprite0_hit(p, line);
 }
 
+uint8_t ppu_s0_row;                          /* the row of sprite 0 the look ahead last ended at */
 #pragma GCC push_options
 #pragma GCC optimize ("Os")
 uint32_t ppu_status_change_line(ppu_t *p, uint32_t from, uint32_t ahead)
@@ -1169,6 +1179,7 @@ uint32_t ppu_status_change_line(ppu_t *p, uint32_t from, uint32_t ahead)
                 }
                 p->v = v;
                 line = l < y0 + h ? l : 240;
+                ppu_s0_row = (uint8_t)(l - y0);
             }
         }
     }

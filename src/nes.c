@@ -3458,6 +3458,7 @@ static void tile_loop_run(nes_t *n, uint32_t deadline)
  * `in`: from there, the rounds up to the deadline are done here. Any flag, k and
  * counter in RAM. Returns 0 if the code at pc is something else.
  */
+COLD_CODE
 static __attribute__((noinline)) int count_loop_run(nes_t *n, uint16_t pc, uint32_t deadline)
 {
     static const uint8_t code[16] = {
@@ -3495,6 +3496,7 @@ static __attribute__((noinline)) int count_loop_run(nes_t *n, uint16_t pc, uint3
     }
     return 1;
 }
+COLD_END
 
 static void loop_stop(nes_t *n, uint32_t target)
 {
@@ -5289,6 +5291,7 @@ static int ee_byte(nes_t *n)
     return 1;
 }
 
+COLD_CODE
 static __attribute__((noinline)) void ee_write(nes_t *n, uint8_t v)
 {
     const uint8_t was = n->ee_line;
@@ -5337,6 +5340,7 @@ static __attribute__((noinline)) void ee_write(nes_t *n, uint8_t v)
         n->ee_sh = (uint8_t)(n->ee_sh << 1);
     }
 }
+COLD_END
 
 static __attribute__((noinline)) void timer_due_more(nes_t *n)
 {
@@ -5423,6 +5427,11 @@ static __attribute__((noinline)) uint32_t lines_ahead(const nes_t *n, uint32_t d
 {
     const uint32_t b = n->next_boundary;
     int32_t d;
+    /* The hit is mostly on the same row of the sprite as before: then this line is the one,
+     * and looking would only do its work twice (many games: always the first row). If
+     * it is not, the CPU just wakes up here. */
+    if (b - ((uint32_t)n->ppu.oam[0] + 1u) == ppu_s0_row)
+        return 0;
     if (n->latch_chr || n->eol_done || b - 1u >= 239u)
         return 0;
     d = (int32_t)(deadline - bcycle(n, b));

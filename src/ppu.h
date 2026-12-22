@@ -311,6 +311,7 @@ void    ppu_capture_frame(ppu_t *p);
  * overflow found there); 240 if none before vblank. ahead: nothing that decides
  * where sprite 0 hits changes in that many lines (the CPU waits), so look there for it. */
 uint32_t ppu_status_change_line(ppu_t *p, uint32_t from, uint32_t ahead);
+extern uint8_t ppu_s0_row;
 void    ppu_end_visible_line(ppu_t *p);
 void    ppu_end_prerender_line(ppu_t *p);
 
