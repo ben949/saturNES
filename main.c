@@ -366,6 +366,118 @@ static ppu_page_t _pool[POOL_PAGES];
 #define PRG_FAST_MAX    0x20000
 #define PIN_BYTES       0x4000                  /* of a bigger PRG, kept here */
 static uint8_t _prg_fast[PRG_FAST_MAX] __aligned(16);
+
+/* ---- Yaul's memory, in place of its kernel/mm/internal.c ----
+ * Yaul keeps 40 KB of work RAM for itself (_private_pool) and starts an
+ * allocator there, and a second one from ___end up (3 KB more, at least). It
+ * uses 400 bytes of that: at the start a table for its DMA queue and a list of
+ * callbacks. The rest is for the text screen of its error report. All of that
+ * file's functions are here, so the linker leaves it, and tlsf.c, out.
+ * Nothing is ever given back. What does not fit in _yaul_mem is asked for only
+ * when the program has stopped (an error report: some 5 KB): that is taken from
+ * _prg_fast, which no game needs any more then. (It has to be high work RAM: the
+ * report goes to VDP2 by SCU DMA.) */
+void __mm_init(void);
+void *__malloc(size_t n);
+void *__realloc(void *old, size_t n);
+void *__memalign(size_t align, size_t n);
+void __free(void *p);
+void *__user_malloc(size_t n);
+void *__user_realloc(void *old, size_t n);
+void *__user_memalign(size_t align, size_t n);
+void __user_free(void *p);
+void __mm_stats_walk(void *walker, void *work);
+void __mm_stats_private_walk(void *walker, void *work);
+
+static uint8_t _yaul_mem[512] __aligned(256);
+static uint32_t _yaul_at, _yaul_late;    /* bytes used: of _yaul_mem, of _prg_fast */
+
+COLD_CODE
+void
+__mm_init(void)
+{
+        _yaul_at = _yaul_late = 0;
+}
+
+void *
+__memalign(size_t align, size_t n)
+{
+        uint32_t at;
+        if (align < 16)
+                align = 16;
+        /* (the DMA table: Yaul asks for 16 x 8 bytes, its 16 entries take 12 each) */
+        n = align >= 256 && n < 256 ? 256 : (n + 15) & ~15u;
+        at = (_yaul_at + align - 1) & ~(align - 1);
+        if (align <= 256 && at + n <= sizeof _yaul_mem) {
+                _yaul_at = at + n;
+                return _yaul_mem + at;
+        }
+        at = (((uint32_t)_prg_fast + _yaul_late + align - 1) & ~(align - 1)) - (uint32_t)_prg_fast;
+        if (n > sizeof _prg_fast || at > sizeof _prg_fast - n)
+                return NULL;
+        _yaul_late = at + n;
+        return memset(_prg_fast + at, 0, n);     /* (a game was in there) */
+}
+
+void *
+__malloc(size_t n)
+{
+        return __memalign(16, n);
+}
+
+/* (nobody asks for this) */
+void *
+__realloc(void *old, size_t n)
+{
+        (void)old;
+        (void)n;
+        return NULL;
+}
+
+void
+__free(void *p)
+{
+        (void)p;
+}
+
+void *
+__user_malloc(size_t n)
+{
+        return __memalign(16, n);
+}
+
+void *
+__user_realloc(void *old, size_t n)
+{
+        return __realloc(old, n);
+}
+
+void *
+__user_memalign(size_t align, size_t n)
+{
+        return __memalign(align, n);
+}
+
+void
+__user_free(void *p)
+{
+        (void)p;
+}
+
+void
+__mm_stats_walk(void *walker, void *work)
+{
+        (void)walker;
+        (void)work;
+}
+
+void
+__mm_stats_private_walk(void *walker, void *work)
+{
+        (void)walker;
+        (void)work;
+}
+COLD_END
 /* Decoded tile pages (2 KB each), then room for translated code: the
  * pool and the code share this (the tile-pages setting moves the line). */
 #define POOL_AREA       (POOL_PAGES * 2)

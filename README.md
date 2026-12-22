@@ -56,13 +56,13 @@ None of the 61 games it was tested with need one, disk games included. This was 
 | 1, 155 | MMC1, MMC1A | ✓ | PRG RAM enable; 16/32 KB PRG RAM (SOROM, SXROM, SZROM) |
 | 2 | UxROM | ✓ | |
 | 3 | CNROM | ✓ | |
-| 4 | MMC3 (incl. four-screen) | ✓ | MMC6 |
-| 5 | MMC5 | ✓ | Extended attributes, vertical split, PCM channel, PRG RAM at $8000–$DFFF |
+| 4 | MMC3 (incl. four-screen) | ✓ | MMC6 (StarTropics 1 and 2) |
+| 5 | MMC5 | ✓ | Extended attributes (Just Breed, Koei's games), vertical split, PCM channel, PRG RAM at $8000–$DFFF and its bank switching (Uncharted Waters, Bandit Kings of Ancient China) |
 | 7 | AxROM | ✓ | |
 | 9, 10 | MMC2, MMC4 | ✓ | |
 | 11 | Color Dreams | ✓ | |
 | 16, 153, 159 | Bandai FCG / LZ93D50 (EEPROM, RAM) | ✓ | |
-| 18 | Jaleco SS88006 | | Speech chip |
+| 18 | Jaleco SS88006 | | Speech chip: the voices are silent (the Moe Pro! baseball games) |
 | 19, 210 | Namco 163 (sound), 175, 340 | ✓ (19) | 163: RAM write protect |
 | 20 | Famicom Disk System (sound) | ✓ | The real drive's slow loading (loads are faster on purpose) |
 | 21, 22, 23, 25 | Konami VRC2, VRC4 | ✓ | WRAM enable bit |
@@ -76,10 +76,10 @@ None of the 61 games it was tested with need one, disk games included. This was 
 | 66 | GxROM | ✓ | |
 | 67 | Sunsoft-3 | | |
 | 68 | Sunsoft-4 | ✓ | RAM enable |
-| 69 | Sunsoft FME-7 | ✓ | Sunsoft 5B sound (Gimmick!) |
+| 69 | Sunsoft FME-7 | ✓ | Sunsoft 5B sound: the Japanese Gimmick! plays without that part of its music |
 | 70, 152 | Bandai | ✓ | |
 | 71 | Camerica | ✓ | |
-| 72, 92 | Jaleco JF-17, JF-19 | | Speech chip |
+| 72, 92 | Jaleco JF-17, JF-19 | | Speech chip: the voices are silent (Moero!! Pro Tennis, Moero!! Pro Yakyuu '88) |
 | 73 | Konami VRC3 | ✓ | |
 | 74, 245 | MMC3 with CHR RAM (Chinese) | | |
 | 75 | Konami VRC1 | | |
@@ -88,7 +88,7 @@ None of the 61 games it was tested with need one, disk games included. This was 
 | 79, 113, 146 | NINA-03/06, Sachen | | |
 | 80, 207, 82 | Taito X1-005, X1-017 | | RAM enable; 82's IRQ |
 | 85 | Konami VRC7 (FM sound) | ✓ | RAM enable, sound test register |
-| 86 | Jaleco JF-13 | | Speech chip |
+| 86 | Jaleco JF-13 | | Speech chip: the umpire is silent (Moero!! Pro Yakyuu) |
 | 87 | Jaleco | ✓ | |
 | 89, 93, 140, 184 | Sunsoft-2, Jaleco, Sunsoft-1 | ✓ | |
 | 90, 209, 211 | J.Y. Company | ✓ | CPU-write IRQ source, $C007, jumpers at $5000 |
@@ -104,8 +104,8 @@ None of the 61 games it was tested with need one, disk games included. This was 
 
 | Mapper | What | Why |
 |---|---|---|
-| 13, 30 | CPROM, UNROM 512 | 16–32 KB CHR RAM: no room |
-| 77 | Napoleon Senki | Not implemented |
+| 13, 30 | CPROM, UNROM 512 | 16–32 KB CHR RAM: not implemented |
+| 77 | Irem's board for Napoleon Senki (its only game) | Not implemented |
 | 99, 105 | VS. System, NES-EVENT | Arcade/competition hardware |
 | 157 | Bandai Datach | Barcode reader |
 | 191, 192, 194, 195 | Chinese MMC3 variants | RAM banks undocumented |
