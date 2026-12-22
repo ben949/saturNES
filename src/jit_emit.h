@@ -469,8 +469,8 @@ static uint16_t *page_read(uint16_t *p)
 /* PPU registers without C where the PPU state allows it (cpu6502_sh2.sx) */
 extern const uint16_t cpu_sh2_pw0[], cpu_sh2_pw1[], cpu_sh2_pw3[], cpu_sh2_pw5[],
                       cpu_sh2_pw6[], cpu_sh2_pw7[], cpu_sh2_pr2[], cpu_sh2_pr7[];
-extern const uint16_t cpu_sh2_mwsel[];
-uint8_t *cpu_sh2_sel;                        /* (cpu6502.h) */
+extern const uint16_t cpu_sh2_mwsel[], cpu_sh2_mw1[];
+uint8_t *cpu_sh2_sel, *cpu_sh2_m1;           /* (cpu6502.h) */
 const uint16_t *const cpu_sh2_pw[8] = {      /* (.Lslow_write uses it too) */
     cpu_sh2_pw0, cpu_sh2_pw1, 0, cpu_sh2_pw3, 0, cpu_sh2_pw5, cpu_sh2_pw6, cpu_sh2_pw7 };
 static const uint16_t *const ppu_r[8] = { 0, 0, cpu_sh2_pr2, 0, 0, 0, 0, cpu_sh2_pr7 };
@@ -608,6 +608,8 @@ static uint16_t *write_op(uint16_t *p, const ins_t *in, int reg, uint32_t rem)
             /* a register or a mapper write: always slow */
             if (cpu_sh2_sel && (a & 0xE001) == 0x8000) {
                 p = call_to(p, cpu_sh2_mwsel, (uint16_t)(0x6003 | (reg << 4)));
+            } else if (cpu_sh2_m1 && a >= 0x8000) {
+                p = call_to(p, cpu_sh2_mw1 + ((a >> 13) & 3) * 2, (uint16_t)(0x6003 | (reg << 4)));
             } else if (a < 0x4000 && cpu_sh2_pw[a & 7u]) {
                 p = call_to(p, cpu_sh2_pw[a & 7u], (uint16_t)(0x6003 | (reg << 4)));   /* mov reg,r0 */
             } else {

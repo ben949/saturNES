@@ -26,6 +26,15 @@ uint32_t save_pack(const uint8_t *ram, uint8_t *out, int thorough);
 /* returns 0 if the data was valid and has been unpacked into ram */
 int      save_unpack(const uint8_t *in, uint32_t len, uint8_t *ram);
 
+/* A SAROO keeps a program's saves in 64 KB of its memory (a header, then blocks
+ * of 128 bytes; the saves are a chain). Its code follows that chain without
+ * end if a link goes back, and one block that belongs to two saves breaks it at
+ * the next write. So before its functions are used: a bad link is cut, the
+ * saves behind it are found and put back in the chain, and the list of used
+ * blocks is made from the saves. mem: where that memory is; anything
+ * else there is left alone. Returns 1 if something was put right. */
+int      saroo_repair(volatile uint8_t *mem);
+
 /* General-purpose packing for save states (LZ77): out needs len + len / 8
  * + 8 bytes; work: 8 KB (2-byte aligned). Unpack returns the unpacked
  * length, or 0 if the data is not valid or would exceed max. */

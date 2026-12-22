@@ -1143,6 +1143,7 @@ int nes_load_fds(nes_t *n, const uint8_t *disk, uint32_t size, uint8_t *mem,
         extern void cpu_sh2_jit_ram_code(uint8_t *mem);
         cpu_sh2_jit_ram_code(mem);
     }
+    cpu_sh2_sel = cpu_sh2_m1 = 0;            /* (no other game's mapper) */
     cpu_sh2_jit_init(&n->cpu, mem, 0x8000u + FDS_BIOS_BYTES);
     {
         extern void cpu_sh2_jit_fixed(uint16_t lo);

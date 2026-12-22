@@ -583,6 +583,26 @@ static void mmc1_apply(nes_t *n, int what)
     }
 }
 
+#ifdef __sh__
+/* The core's (.Lm1_last): the last of the five writes to $E000. No PPU sync and no
+ * time needed, as in mmc1_write. */
+static nes_t *m1_nes;
+void nes_mmc1_prg(uint32_t v)
+{
+    nes_t *const n = m1_nes;
+    const uint8_t bank = (uint8_t)(n->mmc1.shift | (v & 1) << 4);
+    n->mmc1.shift = 0;
+    n->mmc1.count = 0;
+    if (bank == n->mmc1.prg)
+        return;
+    n->mmc1.prg = bank;
+    if ((n->mmc1.ctrl & 0x0C) == 0x0C && n->prg_size < 0x80000u)
+        map_prg16(n, 0, bank & 0x0Fu);       /* ($C000 stays) */
+    else
+        mmc1_apply(n, MMC1_PRG);
+}
+#endif
+
 static void mmc1_write(nes_t *n, uint16_t a, uint8_t v)
 {
     /* Writes on consecutive cycles (the dummy write of a read-modify-write
@@ -2834,6 +2854,9 @@ int nes_load(nes_t *n, const uint8_t *rom, uint32_t size, ppu_page_t *pool, int3
 #ifdef __sh__
     /* the core stores a $8000 write that only picks a register by itself */
     cpu_sh2_sel = (mapper == 4 || mapper == 118) ? &n->mmc3.select : 0;
+    /* ... and MMC1's writes that only shift a bit in, or change the PRG bank */
+    cpu_sh2_m1 = (mapper == 1 && n->sub_mapper != 5) ? &n->mmc1.shift : 0;
+    m1_nes = n;
 #endif
     n->chr_outer = 0;
     n->huang8k = mapper == 116 && n->sub_mapper == 2;

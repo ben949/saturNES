@@ -307,6 +307,85 @@ int save_unpack(const uint8_t *in, uint32_t len, uint8_t *ram)
 }
 
 /* ------------------------------------------------------------------------ */
+/* The header: "SaroSave", u32 size, u16 block size, u16 free blocks, .. $3E: the
+ * first save's block, $40: used blocks (a bit each). A save's first block: name (11),
+ * $0C size, $10 comment, $3E the next save, $40 its blocks. (From the
+ * firmware's source, Firm_Saturn/game_save.c.) */
+static uint32_t be16(volatile uint8_t *p) { return ((uint32_t)p[0] << 8) | p[1]; }
+
+/* A save's first block? Its blocks must be as many as its size needs. */
+static int saroo_save(volatile uint8_t *p)
+{
+    const uint32_t size = be16(p + 0x0E);
+    uint32_t i, n = 0;
+    for (i = 0; i < 512; i++)
+        n += (p[0x40 + (i >> 3)] >> (i & 7)) & 1;
+    return p[0] >= 0x20 && p[0] <= 0x7E && be16(p + 0x0C) == 0 && size != 0 &&
+           n == (size + 127) / 128 && !(p[0x40] & 1);
+}
+
+int saroo_repair(volatile uint8_t *mem)
+{
+    static const char magic[] = "SaroSave\0\1\0\0\0\200";
+    uint8_t used[64], seen[64];
+    uint32_t at = 0, k, i, n;
+    int changed = 0, cut = 0;
+
+    for (i = 0; i < 14; i++)
+        if (mem[i] != (uint8_t)magic[i])
+            return 0;
+    for (i = 0; i < 64; i++)
+        used[i] = seen[i] = 0;
+    used[0] = seen[0] = 1;                   /* the header itself */
+    while ((k = be16(mem + at * 128 + 0x3E)) != 0) {
+        volatile uint8_t *const p = mem + k * 128;
+        volatile uint8_t *const link = mem + at * 128 + 0x3E;
+        if (k >= 512 || (seen[k >> 3] & (1u << (k & 7))) || !saroo_save(p)) {
+            link[0] = link[1] = 0;
+            changed = cut = 1;
+            break;
+        }
+        seen[k >> 3] |= (uint8_t)(1u << (k & 7));
+        used[k >> 3] |= (uint8_t)(1u << (k & 7));
+        for (i = 0; i < 64; i++)
+            used[i] |= p[0x40 + i];
+        at = k;
+    }
+    /* The chain was cut: the saves that came after it are put at its end. Theirs are
+     * the blocks still marked as used (a deleted save's are not). */
+    for (k = 1; cut && k < 512; k++) {
+        volatile uint8_t *const p = mem + k * 128;
+        const uint8_t bit = (uint8_t)(1u << (k & 7));
+        if (!(mem[0x40 + (k >> 3)] & bit) || (used[k >> 3] & bit) || !saroo_save(p))
+            continue;
+        for (i = 0; i < 64 && !(p[0x40 + i] & (uint8_t)(used[i] | ~mem[0x40 + i])); i++)
+            ;
+        if (i < 64 || (p[0x40 + (k >> 3)] & bit))
+            continue;
+        mem[at * 128 + 0x3E] = (uint8_t)(k >> 8);
+        mem[at * 128 + 0x3F] = (uint8_t)k;
+        p[0x3E] = p[0x3F] = 0;
+        used[k >> 3] |= bit;
+        for (i = 0; i < 64; i++)
+            used[i] |= p[0x40 + i];
+        at = k;
+    }
+    for (n = 512, i = 0; i < 512; i++)
+        n -= (used[i >> 3] >> (i & 7)) & 1;
+    for (i = 0; i < 64; i++)
+        if (mem[0x40 + i] != used[i]) {
+            mem[0x40 + i] = used[i];
+            changed = 1;
+        }
+    if (be16(mem + 0x0E) != n) {
+        mem[0x0E] = (uint8_t)(n >> 8);
+        mem[0x0F] = (uint8_t)n;
+        changed = 1;
+    }
+    return changed;
+}
+
+/* ------------------------------------------------------------------------ */
 /* Save states: LZ77. Groups of 8 items after a flag byte (bit set = match);
  * a literal is one byte, a match two: offset - 1 (12 bits), length - 3
  * (4 bits). Header: "LZ", then the unpacked length (2 bytes, big end). */

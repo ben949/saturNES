@@ -26,12 +26,13 @@
  *
  * Boot shows a game list read from GAMES.PAK on the disc (tools/mkpack.py).
  * Battery RAM is saved to the Saturn's internal backup memory (so saves also
- * show in the system's own save manager): it is compared with the last
- * saved copy every 16 frames, and written once it has changed and then
- * stayed the same for ~2 seconds, and again when leaving the game.
+ * show in the system's own save manager) when the game is left, if it changed.
+ * The same for what a disk game wrote to its disk.
  *
  * Controls (Saturn -> NES): B, C = A   A, X = B   Y, Z = Select
- *                           Start = Start   A+B+C+Start = back to the list
+ *                           Start = Start
+ *                           A+B+C+Start = save, back to the list
+ *                           Reset button = save, restart the console
  *                           L + R = show/hide the frame-rate counter
  */
 #include <yaul.h>
@@ -399,10 +400,11 @@ _frt(void)
 }
 
 
-/* In-game saves are written by the slave, so the game never stops for the
- * backup memory: the master copies the battery RAM to _save_snap and asks. */
+/* Battery RAM and disks are written to backup memory when the game is left
+ * (A+B+C+Start or Reset), never while it runs: a write stops the picture, for
+ * seconds with some cartridges. Only a save state is written at once, by the
+ * slave, so the game itself goes on. */
 static volatile int32_t _save_state __uncached;     /* 0 idle, 1 asked, 2 ok, 3 failed */
-static volatile int32_t _save_kind __uncached;      /* 0 battery RAM, 1 save state, 2 a disk's changes */
 static bool _save_job_run(void);
 static void _snd_render(void);
 
@@ -670,7 +672,7 @@ _watchdog(void)
                 _hex(b + 15, saturnes_sexc[4], 8);
                 _hex(b + 27, _s_where, 1);
                 video_alarm(0x801F);         /* red */
-        } else if (_wd_s_n >= 180) {
+        } else if (_wd_s_n >= (_s_where == 5 ? 1800 : 180)) {     /* (a save can take seconds) */
                 memcpy(a, "SLAVE STUCK AT - JOB --", 24);
                 _hex(a + 15, _s_where, 1);
                 _hex(a + 21, (uint32_t)_vjob, 2);
@@ -1562,6 +1564,8 @@ static bool _bup_ok;
 static bool _bup_has_internal;
 static bup_device_t _bup_dev = BUP_DEVICE_INTERNAL;   /* where saves go */
 #define _dir            ((bup_directory_t *)LWRAM(0xFE800))  /* menu only */
+/* where a SAROO keeps this program's saves (SAVINFO_ADDR in its firmware) */
+#define SAROO_SAVES     ((volatile uint8_t *)0x220A4000UL)
 #define PACKED_BYTES    (SAVE_MAX_PACKED + 256)
 /* (low work RAM, after the game list: high work RAM is full; the packer runs
  * only when a save is written or read) */
@@ -1569,8 +1573,10 @@ static bup_device_t _bup_dev = BUP_DEVICE_INTERNAL;   /* where saves go */
 /* Kept in the 24 KB Low Work RAM gap between STATE_WORK (0xD0000-0xD2000)
  * and _bup (0xD8000) to free 24 KB of fast High Work RAM for JIT code. */
 #define _sram_saved ((uint8_t *)LWRAM(0xD2000))
-#define _sram_seen  ((uint8_t *)LWRAM(0xD4000))
-#define _save_snap  ((uint8_t *)LWRAM(0xD6000))
+/* battery RAM that could not be written when its game was left: there again if
+ * that game is started next (some room made meanwhile) */
+#define _sram_kept  ((uint8_t *)LWRAM(0xD4000))
+static const void *_kept_game;
 static const game_t *_save_game;
 
 static void
@@ -1580,6 +1586,7 @@ _bup_start(void)
         bup_stat_t stat;
 
         bup_init(&_bup, &devices);
+        (void)saroo_repair(SAROO_SAVES);
         _bup_has_internal = (devices.internal.device != (bup_device_t)-1);
         /* A backup cartridge wins when there is one: on a SAROO that is its
          * per-game save file on the SD card, which also survives a flat
@@ -1695,8 +1702,15 @@ _bup_put(const char *name, const char *comment, uint8_t *data, uint32_t len, uin
         if (n != 0 && strncmp(old.filename, name, 11) == 0) {
                 if (old.data_size >= len && old.data_size <= room)
                         size = old.data_size;
-                else
+                else {
+                        /* (not if the new one would not fit: then the old one stays) */
+                        bup_stat_t st;
+                        if (bup_status(_bup_dev, 0, &st) == BUP_OK &&
+                            st.free_blocks * st.block_size + old.data_size < size + size / 16 + 3 * st.block_size)
+                                return false;
                         bup_delete(_bup_dev, name);
+                        (void)saroo_repair(SAROO_SAVES);   /* (a block it shared is still the other's) */
+                }
         }
         if (size > room)
                 size = room;
@@ -1727,7 +1741,6 @@ _save_write(const game_t *g, const uint8_t *ram, int thorough)
 static const void *_state_game;
 static uint32_t _state_len, _state_packed;
 static uint32_t _fds_packed;             /* a disk's changes, packed: length in _st_pack */
-static bool _fds_unsaved;                /* writing them failed: again when the game ends */
 
 static bool
 _state_write_job(const game_t *g)
@@ -2028,9 +2041,16 @@ _settings_screen(void)
 static void
 _saves_screen(void)
 {
-        static const char *names[MAX_SAVES];
-        static uint16_t blocks[MAX_SAVES];
-        static char other[MAX_SAVES][36];      /* (40 name + " state" + NUL = 33) */
+        /* (low work RAM: high work RAM is full) */
+        typedef struct {
+                const char *names[MAX_SAVES];
+                uint16_t blocks[MAX_SAVES];
+                char other[MAX_SAVES][36];      /* (40 name + " state" + NUL = 33) */
+        } lists_t;
+        lists_t *const l = (lists_t *)LWRAM(0xDE400);           /* to 0xDEB00 */
+        const char **const names = l->names;
+        uint16_t *const blocks = l->blocks;
+        char (*const other)[36] = l->other;
         ui_saves_t s;
         uint16_t before = 0xFFFF;
         uint32_t held = 0;
@@ -2091,6 +2111,7 @@ _saves_screen(void)
                 if (s.confirm) {
                         if (press & PERIPHERAL_DIGITAL_A) {
                                 bup_delete(_bup_dev, _dir[s.cursor].filename);
+                                (void)saroo_repair(SAROO_SAVES);
                                 /* a deleted state is gone from memory too */
                                 if (_state_game != NULL &&
                                     strncmp(_dir[s.cursor].filename,
@@ -2301,7 +2322,6 @@ _load_fds(const game_t *g)
         /* after the disk: room for states and saves (up to four sides) */
         at = (padded + fds_work_bytes(ROM_BUFFER, g->size) + 3u) & ~3u;
         _fds_diff = NULL;
-        _fds_unsaved = false;
         if (at + 2u * FDS_RAW_BYTES + FDS_PACK_BYTES <= ROM_MAX) {
                 _st_raw = ROM_BUFFER + at;
                 _fds_diff = _st_raw + FDS_RAW_BYTES;
@@ -2608,19 +2628,10 @@ _show_stats(bool *on)
 static bool
 _save_job_run(void)
 {
-        if (_save_kind == 1)
-                return _state_write_job(_save_game);
-        if (_save_kind == 2)
-                return _bup_put(_save_game->save_name, _save_game->name, _st_pack, _fds_packed, _st_pack_max);
-        return _save_write(_save_game, _save_snap, 0);
+        return _state_write_job(_save_game);
 }
 
-static void
-_save_if_changed(const game_t *g, int thorough)
-{
-        if (memcmp(_nes.wram, _sram_saved, SAVE_RAM_BYTES) != 0 && _save_write(g, _nes.wram, thorough))
-                memcpy(_sram_saved, _nes.wram, SAVE_RAM_BYTES);
-}
+static bool _reset_off;                      /* the Reset button does not restart the console */
 
 /* A short message over the picture (cleared after a while) */
 static uint32_t _msg_until;
@@ -2642,16 +2653,10 @@ _save_job_finish(void)
         while (_save_state == 1) {
         }
         if (_save_state >= 2) {
-                if (_save_kind == 0 && _save_state == 2)
-                        memcpy(_sram_saved, _save_snap, SAVE_RAM_BYTES);
-                else if (_save_kind == 1 && _save_state == 3)
+                if (_save_state == 3)
                         _msg("state kept until power off: no room");
-                else if (_save_kind == 2 && _save_state == 3) {
-                        _fds_unsaved = true;
-                        _msg("disk not saved: no room");
-                }
                 _save_state = 0;
-                _save_kind = 0;
+                _reset_off = false;             /* (the backup memory calls switch it on) */
         }
 }
 
@@ -2676,7 +2681,6 @@ _state_save(const game_t *g)
         _msg("state saved");
         if (_state_packed + 256 <= _st_pack_max && _bup_ok) {
                 _save_game = g;
-                _save_kind = 1;
                 _save_state = 1;
                 cpu_dual_slave_notify();
         }
@@ -2733,29 +2737,6 @@ _fds_restore(const game_t *g)
                 nes_fds_apply(&_nes, _fds_diff, len);
 }
 
-/* Once a frame: a third of a second after the game has written to its disk
- * and stopped the drive, the slave saves it. */
-static void
-_fds_autosave(const game_t *g)
-{
-        static uint8_t quiet;
-        if (!nes_fds_unsaved(&_nes)) {
-                quiet = 0;
-        } else if (++quiet >= 20 && _save_state == 0 && _bup_ok && _fds_diff) {
-                quiet = 0;
-                if (!_fds_pack_changes()) {
-                        _fds_unsaved = true;
-                        _msg("disk not saved: too much on it");
-                        return;
-                }
-                _fds_unsaved = false;
-                _save_game = g;
-                _save_kind = 2;
-                _save_state = 1;
-                cpu_dual_slave_notify();
-        }
-}
-
 static void
 _state_load(const game_t *g)
 {
@@ -2801,12 +2782,47 @@ _state_load(const game_t *g)
 }
 COLD_END
 
+/* ---- The Reset button ----
+ * It makes the SMPC restart the console (an NMI), and what was not saved would be
+ * lost. In a game that is switched off (RESDISA): the button leaves the game, which
+ * saves, and then the console is restarted from here. Its state is bit 4 of the SMPC's status register, new at
+ * each vblank (SMPC manual, 3.1). Taken when it is let go: were it still held
+ * when the backup memory calls switch it on again, the console could restart
+ * before the save is written. */
+static bool _reset_go;                       /* the game is left for a restart */
+static uint8_t _reset_n;                     /* fields held; 0x80: not let go yet since the start */
+static bool
+_reset_pressed(void)
+{
+        if (!_reset_off) {
+                /* never waiting: tried again next frame while the pads are being read */
+                const uint8_t mask = cpu_intc_mask_get();
+                cpu_intc_mask_set(15);
+                if (!_pad_busy && !(SMPC_SF8 & 1)) {
+                        SMPC_SF8 = 1;
+                        *(volatile uint8_t *)0x2010001FUL = 0x1A;    /* COMREG: RESDISA */
+                        _reset_off = true;
+                }
+                cpu_intc_mask_set(mask);
+        }
+        if (SMPC_SR8 & 0x10) {
+                if (_reset_n < 0x40)
+                        _reset_n++;
+                return false;
+        }
+        {
+                const bool go = _reset_n >= 4 && _reset_n <= 0x40;
+                _reset_n = 0;
+                return go;
+        }
+}
+
 /* (not inlined into main(), which is cold: this is the loop that runs every frame) */
 static __attribute__((noinline)) const char *
 _run_game(const game_t *g)
 {
         const char *err;
-        uint32_t last_vblank, frame = 0, stable = 0, m_busy = 0, s_mark = 0;
+        uint32_t last_vblank, m_busy = 0, s_mark = 0;
         uint32_t ahead = 0;             /* frames started for a field still to come */
         uint32_t flips_mark = video_flips;
         bool overlay_on = false;
@@ -2816,14 +2832,16 @@ _run_game(const game_t *g)
         if ((err = _load_game(g)) != NULL)
                 return err;
 
+        if (g->fds || _nes.battery)
+                _show_status("reading the save", g->name);
         if (g->fds)
                 _fds_restore(g);
         if (_nes.battery) {
                 save_index(_nes.prg, _nes.prg_size);
-                if (_save_load(g, _nes.wram))
-                        save_pack(_nes.wram, _packed, 1);   /* warm up the packer */
+                (void)_save_load(g, _nes.wram);
                 memcpy(_sram_saved, _nes.wram, SAVE_RAM_BYTES);
-                memcpy(_sram_seen, _nes.wram, SAVE_RAM_BYTES);
+                if (_kept_game == g)
+                        memcpy(_nes.wram, _sram_kept, SAVE_RAM_BYTES);
         }
         _vjob = -1;
         _vworking = -1;
@@ -2869,11 +2887,13 @@ _run_game(const game_t *g)
         _fps_vblank_mark = _vblank_count;
         _frames_this_second = 0;
 
+        _reset_off = _reset_go = false;
+        _reset_n = 0x80;
         while (true) {
                 _m_beat = _m_beat + 1;
                 _m_where = 1;
                 _buttons();
-                if (_handle_system_buttons())
+                if (_handle_system_buttons() || (_reset_go = _reset_pressed()))
                         break;
                 {
                         /* R + X: save state, R + Y: load state */
@@ -2888,7 +2908,6 @@ _run_game(const game_t *g)
                 }
                 if (g->fds) {
                         _fds_sides();
-                        _fds_autosave(g);
                 }
                 if (_msg_until && (int32_t)(_vblank_count - _msg_until) >= 0) {
                         video_text_clear(25, 5, 30);
@@ -2935,30 +2954,7 @@ _run_game(const game_t *g)
                         }
                 }
                 _frames_this_second++;
-                frame++;
 
-                /* Battery RAM: check 512 bytes per frame (full 8 KB every 16 frames)
-                 * to avoid a single-frame LWRAM comparison spike on cpu1. */
-                if (_nes.battery) {
-                        const uint32_t slice = (frame & 15u) * 512u;
-                        static uint8_t sram_dirty;
-                        if (memcmp(_nes.wram + slice, _sram_seen + slice, 512) != 0) {
-                                memcpy(_sram_seen + slice, _nes.wram + slice, 512);
-                                sram_dirty = 1;
-                        }
-                        if ((frame & 15u) == 15u) {
-                                if (sram_dirty) {
-                                        stable = 0;
-                                        sram_dirty = 0;
-                                } else if (++stable == 7 && _save_state == 0 &&
-                                           memcmp(_nes.wram, _sram_saved, SAVE_RAM_BYTES) != 0) {
-                                        memcpy(_save_snap, _nes.wram, SAVE_RAM_BYTES);
-                                        _save_game = g;
-                                        _save_state = 1;
-                                        cpu_dual_slave_notify();
-                                }
-                        }
-                }
                 if (_save_state >= 2)
                         _save_job_finish();
 
@@ -3014,14 +3010,32 @@ _run_game(const game_t *g)
         cpu_cache_purge();                   /* the slave used the packer */
         if (_nes.battery && memcmp(_nes.wram, _sram_saved, SAVE_RAM_BYTES) != 0) {
                 _show_status("saving", g->name);
-                _save_if_changed(g, 1);
+                if (_save_write(g, _nes.wram, 1)) {
+                        if (_kept_game == g)
+                                _kept_game = NULL;
+                } else {
+                        memcpy(_sram_kept, _nes.wram, SAVE_RAM_BYTES);
+                        _kept_game = g;
+                        err = "NOT SAVED: make room, start it again";
+                }
         }
-        if (g->fds && _fds_diff && _bup_ok && (_nes.fds.written || _fds_unsaved)) {
+        if (g->fds && _fds_diff && _nes.fds.written) {
                 _show_status("saving", g->name);
-                if (_fds_pack_changes())
-                        _bup_put(g->save_name, g->name, _st_pack, _fds_packed, _st_pack_max);
+                if (!_fds_pack_changes())
+                        err = "NOT SAVED: too much on the disk";
+                else if (!_bup_put(g->save_name, g->name, _st_pack, _fds_packed, _st_pack_max))
+                        err = "NOT SAVED: backup memory is full";
         }
-        return NULL;
+        smpc_smc_resenab_call();             /* the Reset button restarts the console again */
+        if (_reset_go && err == NULL) {
+                /* (what was not saved is not thrown away: then the list, with the message) */
+                const uint32_t t = _vblank_count;
+                smpc_smc_nmireq_call();          /* as if the button had been pressed */
+                while (_vblank_count - t < 60) {
+                }
+                smpc_smc_sysres_call();          /* (still here: the other way) */
+        }
+        return err;
 }
 
 COLD_CODE

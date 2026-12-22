@@ -21,9 +21,19 @@ DISCLAIMER: This emulator has not been thorougly tested even on hardware, and em
 | R + Y | Load state |
 | X + Z | Switch disk sides (disk games) |
 | L + R | Statistics on / off |
-| A + B + C + Start | Back to the game list |
+| A + B + C + Start | Save, and back to the game list |
 
 In the game list, C opens the saves and X, Y or Z opens the settings.
+
+## Saving: leave the game before you switch off!
+
+**In-game saves are only written to the Saturn when you leave the game**, with A + B + C + Start. The Reset button saves too, and then restarts the console. If you switch the console off while a game is running, everything you saved in that game since you started it is lost.
+
+1. Save in the game as usual.
+2. Press A + B + C + Start, and wait for the game list to come back.
+3. Now you can switch off.
+
+This goes for battery saves and Famicom Disk System saves. Save states (R + X) are written straight away.
 
 ## Which cartridge do I need?
 

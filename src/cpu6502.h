@@ -134,6 +134,9 @@ extern uint32_t cpu_sh2_jit_blocks;       /* blocks translated (statistics) */
 /* MMC3: where the bank select register is kept (0: another board). Set before
  * anything is translated. */
 extern uint8_t *cpu_sh2_sel;
+/* MMC1: where its shift register and count are (0: another board) */
+extern uint8_t *cpu_sh2_m1;
+void nes_mmc1_prg(uint32_t v);            /* (nes.c) the fifth write to $E000 */
 #endif
 
 #endif
