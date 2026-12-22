@@ -796,7 +796,11 @@ _snd_render(void)
                 snd_logic_reset();
                 _snd_logic_reset = 0;
         }
-        while (_ring_tail != _ring_head) {
+        uint32_t done = 0;
+
+        /* (the next picture is waiting: no more than two frames of sound before it,
+         * or sound that takes too long would hold up the picture for ever) */
+        while (_ring_tail != _ring_head && !(_vjob >= 0 && done >= 2)) {
                 const apu_log_t *l = _CT(&_snd_ring[_ring_tail % SND_RING]);
                 if (_snd_apu_pending && _ring_tail == _snd_apu_at) {
                         snd_logic_load(_CT(&_snd_apu_load));
@@ -816,6 +820,7 @@ _snd_render(void)
                 _snd_head = (uint16_t)(_snd_head + 1);
                 SND_CTRL16(SC_HEAD) = _snd_head;
                 _ring_tail = _ring_tail + 1;
+                done++;
         }
 }
 

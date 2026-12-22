@@ -37,7 +37,14 @@ static uint8_t  fd_ph;                   /* place in fd_tab x 2 */
 static uint8_t  fd_new, fd_at;           /* wave changed; the last place used */
 static uint8_t  fd_fm, fd_x0, fd_long;   /* fast modulator: on; X0's place; the same, a long one */
 static uint32_t fd_p, fd_when;           /* pitch the wave was filtered for, and when */
-static uint32_t fd_key;                  /* the modulator's wave in use */
+static uint32_t fd_key;                  /* 1: the fast modulator's slot is set up */
+/* The fast modulator, worked out only when something changed (at every update it
+ * took a whole field: Zelda II's text): the counter after each half step of a
+ * round, whether it comes back to where it began, where the slot's round begins,
+ * and what the last result was for */
+static int8_t   fd_e[64];
+static uint8_t  fd_ok, fd_rot, fd_d, fd_rd;     /* 0: look again, 1: yes, 2: never; ...; depth; depth drawn */
+static uint32_t fd_msum, fd_peak, fd_mp, fd_mm;
 static uint16_t fd_mdl;                  /* X0's MDL word as set */
 static int32_t  fd_ctr;                  /* the modulator's counter, -64 to 63 */
 static uint32_t fd_acc, fd_vt, fd_dt;    /* modulator; envelopes: cycles since a step */
@@ -64,6 +71,7 @@ static void fds_snd_reset(void)
     fd_ctr = 0;
     fd_acc = fd_vt = fd_dt = fd_sum = fd_n = 0;
     fd_last = fd_p = fd_when = fd_key = 0;
+    fd_ok = 0;
     fd_mdl = 0;                          /* (slot_init) */
 }
 
@@ -98,22 +106,41 @@ static int32_t fds_count(int32_t ctr, uint32_t s)
     return s == 4 ? 0 : ((ctr + step[s] + 64) & 127) - 64;
 }
 
+#pragma GCC push_options
+#pragma GCC optimize ("O2")
 static void fds_snd_run(void)
 {
     const uint32_t c = now_abs - fd_last;
+    /* (the bends' mean is for a slow modulator that is heard) */
+    const int want = !fd_fm && fd_vol && !(fd_r[3] & 0x80);
     fd_last = now_abs;
     fds_env(c, &fd_vt, fd_r[0], &fd_vol);
     fds_env(c, &fd_dt, fd_r[4], &fd_depth);
     if (fd_r[7] & 0x80)
         return;
     fd_acc += (fd_r[6] | (fd_r[7] & 15u) << 8) * c;
-    for (; fd_acc >= 65536u; fd_acc -= 65536u) {
-        fd_ctr = fds_count(fd_ctr, fd_tab[fd_ph >> 1]);
-        fd_ph = (fd_ph + 1) & 63;
-        fd_sum += fds_bend(fd_ctr);
-        fd_n++;
+    if (fd_acc >= 65536u) {
+        uint32_t n = fd_acc >> 16, ph = fd_ph;
+        int32_t ctr = fd_ctr;
+        fd_acc &= 0xFFFFu;
+        if (!want && fd_ok == 1 && fd_e[ph] == ctr) {
+            fd_ph = (uint8_t)((ph + n) & 63);        /* (known already) */
+            fd_ctr = fd_e[fd_ph];
+            return;
+        }
+        if (want)
+            fd_n += n;
+        do {
+            ctr = fds_count(ctr, fd_tab[ph >> 1]);
+            ph = (ph + 1) & 63;
+            if (want)
+                fd_sum += fds_bend(ctr);
+        } while (--n);
+        fd_ctr = ctr;
+        fd_ph = (uint8_t)ph;
     }
 }
+#pragma GCC pop_options
 
 /* r: $4040 + r */
 static void fds_snd_write(uint8_t r, uint8_t v)
@@ -149,6 +176,7 @@ static void fds_snd_write(uint8_t r, uint8_t v)
             fd_acc = 0;
     } else if (r == 8 && (fd_r[7] & 0x80)) {
         fd_tab[fd_ph >> 1] = v & 7;
+        fd_ok = 0;
         fd_ph = (fd_ph + 2) & 63;
     }
     fd_r[r] = v;
@@ -215,49 +243,96 @@ static uint32_t fds_next(void)
     return FDS_WAVES + fd_at * 512u;
 }
 
+/* How far each half step of a round has moved the wave (c[0]-c[64]), from fd_rot
+ * at the depth there is now; fd_msum, fd_peak. Returns the middle. */
+static int32_t fds_shape(int32_t *c)
+{
+    int32_t lo = 0, hi = 0;
+    uint32_t i, k;
+    fd_d = fd_depth;
+    fd_mp = 0;
+    for (k = 0; k < 2; k++) {                /* (the mean, then the sums) */
+        if (!k)
+            fd_msum = 0;
+        for (c[0] = 0, i = 0; i < 64; i++) {
+            const uint32_t t = fds_bend(fd_e[(fd_rot + i + 1) & 63]);
+            if (!k) {
+                fd_msum += t;
+                continue;
+            }
+            c[i + 1] = c[i] + (int32_t)t * 64 - (int32_t)fd_msum;
+            if (c[i + 1] < lo)
+                lo = c[i + 1];
+            if (c[i + 1] > hi)
+                hi = c[i + 1];
+        }
+    }
+    fd_peak = (uint32_t)(hi - (lo + hi) / 2);
+    return (lo + hi) / 2;
+}
+
 /* The fast modulator at pitch p: sets FDS_MOD and X0's MDL; returns the sum of
  * the 64 bends, or 0 if it cannot be done so. */
 static uint32_t fds_fm(uint32_t p)
 {
     const uint32_t m = fd_r[6] | (fd_r[7] & 15u) << 8;
-    int32_t c[65], ctr = fd_ctr, lo = 0, hi = 0, mid;
-    uint8_t t[64];
-    uint32_t i, k, sum = 0, key = fd_depth, peak, w, mdl, tl, scale;
-    if ((fd_r[7] & 0x80) || m < FDS_FM_MIN || !fd_depth)
+    uint32_t i, k, w, mdl, tl, scale;
+    int32_t c[65], mid = 0;
+    int have = 0;
+    if ((fd_r[7] & 0x80) || m < FDS_FM_MIN || !fd_depth || fd_ok == 2)
         return 0;
-    for (i = 0; i < 64; i++) {           /* once round the table from here */
-        k = (fd_ph + i) & 63;
-        ctr = fds_count(ctr, fd_tab[k >> 1]);
-        t[k] = (uint8_t)fds_bend(ctr);
-        sum += t[k];
+    if (!fd_ok || fd_e[fd_ph] != fd_ctr) {
+        /* once round the table from here */
+        int32_t ctr = fd_ctr;
+        fd_ok = 2;
+        for (i = 0; i < 64; i++) {
+            k = (fd_ph + i) & 63;
+            if (fd_tab[k >> 1] == 4)
+                fd_ok = 0;                   /* (back to 0 there: closed from the next round on) */
+            ctr = fds_count(ctr, fd_tab[k >> 1]);
+            fd_e[(k + 1) & 63] = (int8_t)ctr;
+        }
+        if (ctr != fd_ctr)
+            return 0;
+        fd_ok = 1;
+        fd_d = fd_rd = 0;
     }
-    if (ctr != fd_ctr || !sum)
+    if (!fd_key)
+        fd_rd = 0;
+    if (fd_d != fd_depth) {
+        mid = fds_shape(c);
+        have = 1;
+    }
+    if (!fd_msum)
         return 0;
-    for (c[0] = 0, i = 0; i < 64; i++) {
-        c[i + 1] = c[i] + (int32_t)t[i] * 64 - (int32_t)sum;
-        if (c[i + 1] < lo)
-            lo = c[i + 1];
-        if (c[i + 1] > hi)
-            hi = c[i + 1];
-        key = key * 33u + t[i] + (key >> 27);
-    }
-    key |= 1;
-    mid = (lo + hi) / 2;
-    peak = (uint32_t)(hi - mid);
-    w = p * (peak >> 2) / (m * 256u);    /* how far it moves the wave, in samples */
+    if (fd_key && fd_fm && fd_rd && fd_mp == p && fd_mm == m)
+        return fd_msum;
+    w = p * (fd_peak >> 2) / (m * 256u);     /* how far it moves the wave, in samples */
     if (w < 2 || w > 768)
         return 0;
-    if (key != fd_key) {
+    /* Another depth has the same shape, but for its rounding, and only needs
+     * another level: drawn again when it is a quarter off. */
+    if (!fd_fm || fd_depth * 4u < fd_rd * 3u || fd_depth * 4u > fd_rd * 5u) {
         const uint32_t at = fds_next();
-        fd_key = key;
-        scale = (32767u << 13) / peak;
-        for (i = 0; i < 256; i++) {
-            const int32_t a = c[i >> 2] - mid, b = c[(i >> 2) + 1] - mid;
-            const int32_t v = a + (b - a) * (int32_t)(i & 3) / 4;
-            PCM_PUT(at + i * 2u, (uint16_t)((v * (int32_t)scale) >> 13));
+        if (!fd_fm) {
+            fd_rot = fd_ph;                  /* the slot starts with this half step */
+            have = 0;
+        }
+        if (!have)
+            mid = fds_shape(c);
+        fd_rd = fd_depth;
+        scale = (32767u << 13) / fd_peak;
+        for (i = 0; i < 64; i++) {
+            int32_t v = (c[i] - mid) * (int32_t)scale;
+            const int32_t d = (c[i + 1] - c[i]) * (int32_t)(scale >> 2);
+            for (k = 0; k < 4; k++, v += d)
+                PCM_PUT(at + (i * 4u + k) * 2u, (uint16_t)(v >> 13));
         }
         fds_source(FDS_MOD, at, fd_at, !fd_fm);
     }
+    fd_key = 1;
+    fd_mp = p;
+    fd_mm = m;
     /* full level moves it 2^MDL samples; TL for the rest (0.375 dB a step) */
     for (mdl = 5; (1u << mdl) < w; mdl++)
         ;
@@ -270,7 +345,7 @@ static uint32_t fds_fm(uint32_t p)
         fd_mdl = (uint16_t)mdl;
         emit((uint16_t)(X0 * 0x20 + 0x0E), fd_mdl);
     }
-    return sum;
+    return fd_msum;
 }
 
 static void fds_snd_update(void)
