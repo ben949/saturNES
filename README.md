@@ -1,10 +1,37 @@
-saturNES is an NES emulator for the Sega Saturn, which contains a good amount of mapper support, including certain bootleg mappers (Super Mario World, Donkey Kong Country 4.)
+saturNES is an NES emulator for the Sega Saturn, which contains a good amount of mapper support, including certain bootleg mappers (Super Mario World, Donkey Kong Country 4.) It also runs Famicom Disk System games, with their sound channel and saves.
 This emulator was created with a combination of AI models, those being DeepSeek, Gemini 4 Neon, and Claude Opus 5.5. The large majority of the work was done by Claude Opus 5.5, followed by Gemini, then a minute amount of DeepSeek.
 This emulator is only tested on a SAROO with the 16 MB expansion. There are modes this emulator has to utilize all other expansion carts, along with no expansion cart,  and could possibly work on a CD-R. This has not been tested though.
 
 If you want to build this emulator, you will need to install libyaul (https://github.com/yaul-org/libyaul), along with xorriso, a C compiler (gcc for example) and Python 3. 
 No games are included, so, you will need to make a "roms" folder in the same directory as the Makefile (project root) and put your .nes ROMs in there.
+For Famicom Disk System games, put the .fds files in "roms" too, and the Disk System BIOS (8 KB) in a "bios" folder next to it, named "disksys.rom".
 Once all of this is done, you just need to run "source ~/.yaul.env (or wherever your yaul environment file is)" and "make" in the project root, and it will make a saturNES directory which contains the bin/cue for your SAROO, which you just put in the SAROO/ISO folder on your SD card, assuming your SAROO is fully set up. Enjoy!
+
+## Controls
+
+| Saturn pad | Does |
+|---|---|
+| B or C | NES A |
+| A | NES B |
+| Y | Select |
+| Start | Start |
+| R + X | Save state |
+| R + Y | Load state |
+| X + Z | Switch disk sides (disk games) |
+| L + R | Statistics on / off |
+| A + B + C + Start | Back to the game list |
+
+In the game list, C opens the saves and X, Y or Z opens the settings.
+
+## Which cartridge do I need?
+
+None of the 61 games it was tested with need one, disk games included. This was worked out from memory sizes and tests on a PC; on a real Saturn only the SAROO has been tried.
+
+| Cartridge | What it gives you |
+|---|---|
+| None | Every game up to 768 KB, which includes Kirby's Adventure and Super Mario World, and every disk game tested. Bigger games have some of their graphics converted while they run, which costs a little speed |
+| 1 MB | The same games, with more graphics converted ahead of time |
+| 4 MB, or a SAROO | Room for games over 768 KB, and all graphics converted ahead of time |
 
 ## Mapper support
 
@@ -24,6 +51,7 @@ Once all of this is done, you just need to run "source ~/.yaul.env (or wherever 
 | 16, 153, 159 | Bandai FCG / LZ93D50 (EEPROM, RAM) | ✓ | |
 | 18 | Jaleco SS88006 | | Speech chip |
 | 19, 210 | Namco 163 (sound), 175, 340 | ✓ (19) | 163: RAM write protect |
+| 20 | Famicom Disk System (sound) | ✓ | The real drive's slow loading (loads are faster on purpose) |
 | 21, 22, 23, 25 | Konami VRC2, VRC4 | ✓ | WRAM enable bit |
 | 24, 26 | Konami VRC6 (sound) | ✓ | Banking modes 1–3, ROM nametables |
 | 32 | Irem G-101 | ✓ | |
@@ -64,7 +92,6 @@ Once all of this is done, you just need to run "source ~/.yaul.env (or wherever 
 | Mapper | What | Why |
 |---|---|---|
 | 13, 30 | CPROM, UNROM 512 | 16–32 KB CHR RAM: no room |
-| 20 | Famicom Disk System | Not implemented |
 | 77 | Napoleon Senki | Not implemented |
 | 99, 105 | VS. System, NES-EVENT | Arcade/competition hardware |
 | 157 | Bandai Datach | Barcode reader |

@@ -2333,9 +2333,19 @@ _load_game(const game_t *g)
 
         const bool use_cart = (_cart_ram_contig >= padded) && (_cart_ram_contig >= 0x80000UL);
         const uint32_t rom_max = (_cart_ram_contig > ROM_MAX) ? _cart_ram_contig : ROM_MAX;
+        /* 768 KB and the file's 16-byte header (Kirby's Adventure, Super Mario
+         * World): without room for it in the cartridge its last sector goes over the
+         * start of STATE_RAW, and this game's states start after that (they
+         * need 25 of its 32 KB) */
+        const bool over = !use_cart && padded == ROM_MAX + 2048u;
         uint8_t *const rom_buf = use_cart ? (uint8_t *)CART_RAM_CACHED : ROM_BUFFER;
-        if (g->size < 16 || padded > rom_max)
+        if (g->size < 16 || (padded > rom_max && !over))
                 return "too big";
+        if (over) {
+                if (_state_game != g)
+                        _state_game = NULL;      /* (another game's state is there) */
+                _st_raw = STATE_RAW + 2048;
+        }
         if (_pak_read(g->offset, rom_buf, padded) != 0)
                 return "read error";
         if (use_cart)
@@ -2414,7 +2424,11 @@ _load_game(const game_t *g)
                         if (lw_at < ROM_MAX)
                                 ppu_predecode_chr_lwram(&_nes.ppu, _nes.chr, _nes.chr_size,
                                                         ROM_BUFFER + lw_at, ROM_MAX - lw_at);
-                        if (use_cart) {
+                        if (over && _cart_ram_contig != 0) {
+                                /* (a 1 MB cartridge in two halves: the first holds nothing yet) */
+                                ppu_predecode_chr(&_nes.ppu, _nes.chr, _nes.chr_size,
+                                                  (uint8_t *)CART_RAM_CACHED, _cart_ram_contig);
+                        } else if (use_cart) {
                                 const uint32_t off = (padded + 15u) & ~15u;
                                 if (off < _cart_ram_contig)
                                         ppu_predecode_chr(&_nes.ppu, _nes.chr, _nes.chr_size,
