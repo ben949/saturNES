@@ -57,8 +57,7 @@ static uint16_t _wx[264 + 1];    /* full width: screen x where NES x starts */
  * is then: keep nibbles 0..a, nibbles a..b moved one nibble right, nibbles
  * b..7 two (a, b: the doubled pixels). _wm[x]: those three masks. (Constant
  * shifts only: the SH-2 has no variable shift, and a per-pixel shift was
- * 4x slower.) */
-static uint32_t _wm[256][3];
+ * 4x slower.) In low work RAM. */
 
 #define X_OFFSET     32
 
@@ -98,6 +97,7 @@ static uint32_t _wm[256][3];
 #define _set_of      ((uint8_t *)(VIDEO_LW + 0x800))              /* colour set of each recorded line */
 #define SLOT_COL(s)  ((volatile uint16_t *)((VIDEO_LW + 0xC00 + (uint32_t)(s) * 0x100) | 0x20000000UL))
                                      /* a slot's colours: [set][0-15 background, 16-31 sprites] */
+#define _wm          ((uint32_t (*)[3])(VIDEO_LW + 0x1200))       /* [256][3], to 0x1E00 */
 
 #define V1_HEADER    0x00000
 #define V1_JUMP      0x00040

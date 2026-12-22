@@ -23,8 +23,11 @@
 #ifndef SND_FDS_H
 #define SND_FDS_H
 
-#define FDS_WAVES   SND_V6PULSE          /* 512 bytes each, to 0x5000 */
-#define FDS_PLACES  32
+#define FDS_WAVES   SND_V6PULSE          /* to 0x5000 */
+#define FDS_PLACE   516u                 /* bytes: 256 samples and the first again: the SCSP mixes a
+                                          * sample with the next one in memory, at the loop's end too
+                                          * (it was the next place's wave: a tick every period) */
+#define FDS_PLACES  31
 #define FDS_LONG    0x05000              /* 2 places of 8 periods, for the fast modulator */
 #define FDS_FM_MIN  128u                 /* modulator frequency from which it is fast (55 Hz) */
 #define FDS_MOD     FM0                  /* the slot that is not heard (the VRC7's) */
@@ -184,22 +187,41 @@ static void fds_snd_write(uint8_t r, uint8_t v)
 
 #pragma GCC pop_options
 
-/* the wave, filtered for pitch p, to sound RAM at `at`, `times` times */
+/* the wave, filtered for pitch p, to sound RAM at `at`, `times` times.
+ * Two filters: the unit's own low pass, and the mean over what the slot skips (twice). It
+ * takes a sample of p / 404 (at 1,700 Hz: ten), and overtones above
+ * 22 kHz would fold back as tones that do not belong to the note. */
 static void fds_render(uint32_t p, uint32_t at, uint32_t times)
 {
     /* the low pass: 1 - exp(-x), near enough, x = 2 kHz x 2 pi / (109 p samples a second) */
     const int32_t a = p > 58 ? (int32_t)(115u * 4096u / (p + 57u)) : 4096;
-    int32_t mean = 0, y = 0;
+    const uint32_t n1 = 1u + p / 300u, n2 = 1u + p / 250u, rec = 65536u / (n1 * n2);
+    int16_t d1[32];                      /* the last samples, and their sums */
+    int32_t d2[32];
+    int32_t mean = 0, y = 0, s1 = 0, s2 = 0;
     uint32_t i, k;
+    uint16_t v = 0, first = 0;
     for (i = 0; i < 64; i++)
         mean += fd_wave[i];
+    for (i = 0; i < 32; i++)
+        d1[i] = 0, d2[i] = 0;
     for (i = 0; i < 512; i++) {          /* once round to settle, once to keep */
         const int32_t x = ((int32_t)fd_wave[(i >> 2) & 63] * 64 - mean) * 4;     /* (a step: 256) */
-        y += ((x - y) * a) >> 12;
-        if (i & 256)
+        y += ((x * 8 - y) * a) >> 12;    /* (x 8) */
+        s1 += (y >> 3) - d1[(i - n1) & 31];
+        d1[i & 31] = (int16_t)(y >> 3);
+        s2 += s1 - d2[(i - n2) & 31];
+        d2[i & 31] = s1;
+        if (i & 256) {
+            v = (uint16_t)((s2 * (int32_t)rec) >> 16);
+            if (i == 256)
+                first = v;
             for (k = 0; k < times; k++)
-                PCM_PUT(at + k * 512u + (i & 255) * 2u, (uint16_t)y);
+                PCM_PUT(at + k * 512u + (i & 255) * 2u, v);
+        }
     }
+    if (times == 1)                      /* (a long one loops inside itself) */
+        PCM_PUT(at + 512u, first);
     fd_p = p;
     fd_when = now_abs;
     fd_new = 0;
@@ -240,7 +262,7 @@ static void fds_source(int s, uint32_t at, uint16_t k, int again)
 static uint32_t fds_next(void)
 {
     fd_at = (uint8_t)((fd_at + 1) % FDS_PLACES);
-    return FDS_WAVES + fd_at * 512u;
+    return FDS_WAVES + fd_at * FDS_PLACE;
 }
 
 /* How far each half step of a round has moved the wave (c[0]-c[64]), from fd_rot
@@ -328,6 +350,7 @@ static uint32_t fds_fm(uint32_t p)
             for (k = 0; k < 4; k++, v += d)
                 PCM_PUT(at + (i * 4u + k) * 2u, (uint16_t)(v >> 13));
         }
+        PCM_PUT(at + 512u, (uint16_t)((c[0] - mid) * (int32_t)scale >> 13));
         fds_source(FDS_MOD, at, fd_at, !fd_fm);
     }
     fd_key = 1;
@@ -393,7 +416,10 @@ static void fds_snd_update(void)
         s_sa[X0] = 0xFFFF;
     }
     if (retrig[X0] || s_sa[X0] == 0xFFFF) {
-        const uint32_t at = fd_fm ? FDS_LONG + fd_long * 0x1000u + 3u * 512u : FDS_WAVES + fd_x0 * 512u;
+        const uint32_t at = fd_fm ? FDS_LONG + fd_long * 0x1000u + 3u * 512u : FDS_WAVES + fd_x0 * FDS_PLACE;
+        if (retrig[X0])                  /* AR 28: a note comes up in 0.9 ms. At once it is a click;
+                                          * the unit's low pass rounds it off */
+            emit(X0 * 0x20 + 0x08, 0x001C);
         fds_source(X0, at, 0, retrig[X0]);
         retrig[X0] = 0;
     }
