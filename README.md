@@ -1,5 +1,5 @@
 saturNES is an NES emulator for the Sega Saturn, which contains a good amount of mapper support, including certain bootleg mappers (Super Mario World, Donkey Kong Country 4.) It also runs Famicom Disk System games, with their sound channel and saves.
-This emulator was created with a combination of AI models, those being DeepSeek, Gemini 4 Neon, and Claude Opus 5.5. The large majority of the work was done by Claude Opus 5.5, followed by Gemini, then a minute amount of DeepSeek.
+This emulator was created with a combination of AI models, those being DeepSeek, Gemini 4 Neon, and Claude Opus 5.5/5.6. The large majority of the work was done by Claude Opus 5.5/5.6, followed by Gemini, then a minute amount of DeepSeek.
 This emulator is only tested on a SAROO with the 16 MB expansion. There are modes this emulator has to utilize all other expansion carts, along with no expansion cart,  and could possibly work on a CD-R. This has not been tested though.
 
 If you want to build this emulator, you will need to install libyaul (https://github.com/yaul-org/libyaul), along with xorriso, a C compiler (gcc for example) and Python 3. 
