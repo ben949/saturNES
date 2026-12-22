@@ -1091,9 +1091,41 @@ void ppu_rerecord_line(ppu_t *p, int line, uint16_t v)
     ls->fe[1] = 0;
 #endif
     ls->mset = p->spr_sep ? ppu_spr_set_index(p, line) : 0;
-    p->snap->rec[line] = 1;
+    p->snap->rec[line] = (uint8_t)(1u + p->pal_cur);
     p->line_dirty = 1;                        /* (the next line is recorded too) */
 }
+
+#pragma GCC push_options
+#pragma GCC optimize ("Os")
+/* The colour of a line with rendering off: the backdrop, or, with v in the palette, the
+ * entry it points at (nesdev wiki, "PPU palettes": the background palette hack). */
+uint8_t ppu_off_colour(const ppu_t *p)
+{
+    const uint8_t c = p->palette[(p->v & 0x3F00u) == 0x3F00u ? pal_index(p->v) : 0];
+    return c & ((p->mask & 1) ? 0x30 : 0x3F);
+}
+
+void ppu_pal_split(ppu_t *p)
+{
+    ppu_pals_t *const q = p->snap ? p->snap->pals : 0;
+    uint32_t k, i;
+    if (!q)
+        return;
+    for (k = 0; k < q->n; k++) {
+        for (i = 0; i < 32u && q->pal[k][i] == p->palette[i]; i++) {
+        }
+        if (i == 32u)
+            break;
+    }
+    if (k == PPU_PALS)
+        k = PPU_PALS - 1u;                   /* (more than are kept: the last) */
+    else if (k == q->n) {
+        copy_bytes(q->pal[k], p->palette, 32);
+        q->n++;
+    }
+    p->pal_cur = (uint8_t)k;
+}
+#pragma GCC pop_options
 
 int ppu_begin_line(ppu_t *p, int line)
 {
@@ -1128,8 +1160,10 @@ int ppu_begin_line(ppu_t *p, int line)
         ls->fe[1] = 0;
 #endif
         ls->mset = p->spr_sep ? ppu_spr_set_index(p, line) : 0;
-        p->snap->rec[line] = 1;
+        p->snap->rec[line] = (uint8_t)(1u + p->pal_cur);
         p->line_dirty = 0;
+        if (!(mask & 0x18))
+            ls->x = ppu_off_colour(p);
     } else {
         p->snap->rec[line] = 0;
     }
@@ -1200,6 +1234,7 @@ void ppu_capture_frame(ppu_t *p)
 {
     ppu_fastw_on = 0;
     ppu_frame_t *f = p->snap;
+    p->pal_multi = f->pals && f->pals->n > 1u;
     if (f->ciram_ver != p->ciram_ver) {      /* (most frames: no change) */
         /* only the 32-byte pieces written since this snapshot was filled
          * (versions only grow, so older pieces are already in it) */

@@ -13,7 +13,11 @@
  *       quarter are blank and serve lines with the background turned off.
  *       Then the line scroll tables, one per slot (240 lines x (X, Y)).
  *   A1  NBG1 (text) map.
+ *       Then a back screen table per slot (a colour for each line).
  *   B1  NBG1 font cells, and the back screen colour.
+ * Colour RAM (mode 0): 0-255 the background: four NES palettes for each colour set (a
+ *   game can change its colours on the way down the screen: see _sets), 256 + 128 the
+ *   text, 512-767 the sprites, as the background.
  * VDP1 VRAM:
  *   0x00000  header: system clip, local coordinates (NES x 0 = screen x 32),
  *            then a "skip and jump" whose target selects the slot's list
@@ -77,11 +81,23 @@ static uint32_t _wm[256][3];
 #define FONT_CHAR    (0x60000 / 32)              /* cell number of ' ' */
 #define BLACK_CHAR   (FONT_CHAR + 96)
 #define BOXED_CHAR   (FONT_CHAR + 97)            /* font on a black background */
-#define TEXT_PAL     8                           /* CRAM 128-143 */
+#define TEXT_PAL     8                           /* CRAM 256 + 128-143 */
+#define SPR_CRAM     512
 /* 1-word pattern name, auxiliary mode 1: palette 4 bits, cell 12 bits (the
  * upper cell number bits come from the screen's supplement register) */
 #define PND(pal, ch) ((uint16_t)(((uint32_t)(pal) << 12) | ((uint32_t)(ch) & 0xFFF)))
+/* the same from a page as _row_pages gives it: pool page | colour set << 8 */
+#define PNDS(pal, pg, tile) ((uint16_t)(((uint32_t)(pal) << 12) | (((uint32_t)(pg) << 6) + (tile))))
 #define BLANK_PND    PND(0, BLANK_CHAR)
+#define BACK_TAB(s)  VDP2_VRAM_ADDR(2, 0x1C000 + (s) * 0x200)
+
+/* In low work RAM (video.h: VIDEO_LW): */
+#define SETS         4               /* colour sets of a frame */
+#define _rowa        ((uint16_t (*)[30][4])(VIDEO_LW))            /* (see _rowp) */
+#define _rowa2       ((uint16_t (*)[30][4])(VIDEO_LW + 0x400))
+#define _set_of      ((uint8_t *)(VIDEO_LW + 0x800))              /* colour set of each recorded line */
+#define SLOT_COL(s)  ((volatile uint16_t *)((VIDEO_LW + 0xC00 + (uint32_t)(s) * 0x100) | 0x20000000UL))
+                                     /* a slot's colours: [set][0-15 background, 16-31 sprites] */
 
 #define V1_HEADER    0x00000
 #define V1_JUMP      0x00040
@@ -96,8 +112,9 @@ static uint32_t _wm[256][3];
 #define VDP1_REG16(off) (*(volatile uint16_t *)VDP1(off))
 
 typedef struct {
-        uint16_t cram[32];           /* 0-15: BG palettes, 16-31: sprites */
         uint16_t back;
+        uint8_t  sets;               /* colour sets (SLOT_COL) */
+        uint8_t  back_tab;           /* the back screen: 1 a colour for each line (BACK_TAB) */
         uint8_t  left_clip;
         int16_t  x0, y0, x1, y1;     /* what its sprites cover (y1 < 0: none) */
         uint16_t lines;              /* time VDP1 needs for them, in scan lines */
@@ -174,6 +191,14 @@ _lock_vblank(void)
 }
 
 extern volatile uint32_t video_no_slot;
+/* the back screen: one colour at addr, or a table of 240 */
+static void
+_back_from(uint32_t addr, int table)
+{
+        VDP2_REG16(0x0AC) = (uint16_t)((table ? 0x8000u : 0u) | ((addr >> 17) & 7u));    /* BKTAU */
+        VDP2_REG16(0x0AE) = (uint16_t)((addr >> 1) & 0xFFFFu);
+}
+
 /* the crash report's colour: the back screen, and the vblank leaves it */
 static volatile uint8_t _alarm;
 void
@@ -181,6 +206,7 @@ video_alarm(uint16_t rgb)
 {
         _alarm = 1;
         *(volatile uint16_t *)VDP2_VRAM_ADDR(3, 0x1FFFE) = rgb;
+        _back_from(BACK_SCREEN, 0);
 }
 
 uint32_t
@@ -348,7 +374,7 @@ video_init(const uint16_t *nes_rgb555, ppu_page_t *pool, const uint8_t *pool_mem
                 .aux_mode      = VDP2_SCRN_AUX_MODE_1,
                 .plane_size    = VDP2_SCRN_PLANE_SIZE_1X1,
                 .cpd_base      = FONT,
-                .palette_base  = VDP2_CRAM_MODE_0_OFFSET(0, TEXT_PAL, 0)
+                .palette_base  = VDP2_CRAM_MODE_0_OFFSET(1, TEXT_PAL, 0)
         };
         const vdp2_scrn_normal_map_t nbg1_map = {
                 .plane_a = TEXT_MAP, .plane_b = TEXT_MAP, .plane_c = TEXT_MAP, .plane_d = TEXT_MAP
@@ -403,8 +429,8 @@ video_init(const uint16_t *nes_rgb555, ppu_page_t *pool, const uint8_t *pool_mem
                 for (i = 0; i < 8; i++)
                         b[i] = 0;
         }
-        *(volatile uint16_t *)VDP2_CRAM_MODE_0_OFFSET(0, TEXT_PAL, 1) = RGB1555(1, 31, 31, 31).raw;
-        *(volatile uint16_t *)VDP2_CRAM_MODE_0_OFFSET(0, TEXT_PAL, 2) = RGB1555(1, 0, 0, 0).raw;
+        *(volatile uint16_t *)VDP2_CRAM_MODE_0_OFFSET(1, TEXT_PAL, 1) = RGB1555(1, 31, 31, 31).raw;
+        *(volatile uint16_t *)VDP2_CRAM_MODE_0_OFFSET(1, TEXT_PAL, 2) = RGB1555(1, 0, 0, 0).raw;
 
         /* Empty text map and NBG0 maps */
         {
@@ -540,6 +566,7 @@ video_game_end(void)
         VDP1_REG16(0x04) = 0x0002;              /* PTMR: draw at each frame change */
         VDP2_REG16(0x020) = 0x0002;                  /* BGON: NBG1 only */
         *(volatile uint16_t *)BACK_SCREEN = 0;
+        _back_from(BACK_SCREEN, 0);
 
 }
 COLD_END
@@ -636,8 +663,8 @@ _pick_slot(void)
  * drawn with such lines' pages: the line scrolls 512 further down. */
 static uint16_t _rowp[4][30][4] __aligned(4), _rowp2[4][30][4] __aligned(4);
 /* MMC2/4: a row's columns drawn from the background's other bank: those
- * pages, and the columns (bit per column) */
-static uint16_t _rowa[4][30][4] __aligned(4), _rowa2[4][30][4] __aligned(4);
+ * pages (_rowa, _rowa2), and the columns (bit per column). Every page here is a pool
+ * page | colour set << 8. */
 static uint32_t _rowm[4][30], _rowm2[4][30];
 static int _m2frame;                    /* some row has such columns */
 static uint8_t _sig_m2[SLOTS];          /* the slot's map was drawn with some */
@@ -688,7 +715,7 @@ _draw_row(uint16_t *d, const uint8_t *nt, int row, const uint16_t *pages,
                         const uint32_t tile = t[col];
                         const uint32_t pal = (at[col >> 2] >> (ash | (col & 2))) & 3;
                         const uint16_t *pg = ((m >> col) & 1) ? alt : pages;
-                        d[col] = PND(pal, pg[tile >> 6] * 64 + (tile & 63));
+                        d[col] = PNDS(pal, pg[tile >> 6], tile & 63);
                 }
                 return;
         }
@@ -706,10 +733,10 @@ _draw_row(uint16_t *d, const uint8_t *nt, int row, const uint16_t *pages,
                         const uint32_t pal0 = (a & 3u) << 12;
                         const uint32_t pal1 = ((a >> 2) & 3u) << 12;
                         const uint32_t t0 = t[0], t1 = t[1], t2 = t[2], t3 = t[3];
-                        d[0] = (uint16_t)(pal0 | ((pt[t0 >> 6] + (t0 & 63u)) & 0xFFFu));
-                        d[1] = (uint16_t)(pal0 | ((pt[t1 >> 6] + (t1 & 63u)) & 0xFFFu));
-                        d[2] = (uint16_t)(pal1 | ((pt[t2 >> 6] + (t2 & 63u)) & 0xFFFu));
-                        d[3] = (uint16_t)(pal1 | ((pt[t3 >> 6] + (t3 & 63u)) & 0xFFFu));
+                        d[0] = (uint16_t)(pal0 | (pt[t0 >> 6] + (t0 & 63u)));
+                        d[1] = (uint16_t)(pal0 | (pt[t1 >> 6] + (t1 & 63u)));
+                        d[2] = (uint16_t)(pal1 | (pt[t2 >> 6] + (t2 & 63u)));
+                        d[3] = (uint16_t)(pal1 | (pt[t3 >> 6] + (t3 & 63u)));
                 }
         }
 }
@@ -727,10 +754,10 @@ _draw_row_v(volatile uint16_t *d, const uint8_t *nt, int row, const uint16_t *pa
                 const uint32_t pal = (at[col >> 2] >> (ash | (col & 2))) & 3;
 #ifdef PPU_NO_M2
                 (void)alt; (void)m;
-                d[col] = PND(pal, pages[tile >> 6] * 64 + (tile & 63));
+                d[col] = PNDS(pal, pages[tile >> 6], tile & 63);
 #else
                 const uint16_t *pg = ((m >> col) & 1) ? alt : pages;
-                d[col] = PND(pal, pg[tile >> 6] * 64 + (tile & 63));
+                d[col] = PNDS(pal, pg[tile >> 6], tile & 63);
 #endif
         }
 }
@@ -934,6 +961,71 @@ _build_map(int32_t s, const ppu_frame_t *f, const ppu_line_state_t *ls)
  * other copy of their rows. */
 static uint8_t _rowseen[4][30];
 
+/* The frame's colour sets: a palette (ppu_pals_t) with $2001's grey and emphasis bits. A
+ * game can turn rendering off for some lines and change the palette there, or switch grey
+ * on for a strip (Micro Machines: a title with other colours above and below its bar;
+ * four sets on the character screens). Set k is the background palettes
+ * 4k to 4k + 3 and the sprites' at SPR_CRAM + 64k. */
+static uint8_t _nsets;
+static struct { uint8_t pal, mode; } _sets[SETS];
+
+static uint8_t
+_set_find(uint32_t pal, uint32_t mode)
+{
+        uint32_t k;
+        for (k = 0; k < _nsets; k++)
+                if (_sets[k].pal == pal && _sets[k].mode == mode)
+                        return (uint8_t)k;
+        if (k == SETS) {                        /* no more room: the same palette, or the last */
+                for (k = 0; k < SETS - 1u && _sets[k].pal != pal; k++) {
+                }
+                return (uint8_t)k;
+        }
+        _sets[k].pal = (uint8_t)pal;
+        _sets[k].mode = (uint8_t)mode;
+        _nsets++;
+        return (uint8_t)k;
+}
+
+static const uint8_t *
+_set_pal(const ppu_frame_t *f, uint32_t k)
+{
+        return f->pals && f->pals->n ? f->pals->pal[_sets[k].pal] : f->palette;
+}
+
+/* Every set's colours, and the back screen: one colour, or one for each line. */
+static void
+_colours(int32_t s, const ppu_frame_t *f, slot_state_t *st)
+{
+        uint16_t back[SETS] = { 0 };
+        uint32_t k, i;
+        int line, tab = 0;
+        for (k = 0; k < _nsets; k++) {
+                /* $2001 bits 5-7 (emphasis) pick one of 8 palettes, each decoded from the
+                 * 2C02's attenuated signal; bit 0: grey */
+                const uint8_t mode = _sets[k].mode, *const p = _set_pal(f, k);
+                const uint8_t cmask = (mode & 0x01) ? 0x30u : 0x3Fu;
+                const uint16_t *const rgb = _rgb + (uint32_t)(mode >> 5) * 64u;
+                volatile uint16_t *const c = SLOT_COL(s) + k * 32u;
+                for (i = 0; i < 32; i++)
+                        c[i] = rgb[p[i] & cmask];
+                back[k] = rgb[p[0] & cmask];
+                tab |= back[k] != back[0];
+        }
+        st->sets = _nsets;
+        st->back = back[0];
+        for (line = 0; line < 240 && !tab; line++)
+                tab = f->rec[line] && !f->line[line].mask && _rgb[f->line[line].x & 0x3Fu] != back[0];
+        if (tab) {
+                volatile uint16_t *const t = (volatile uint16_t *)BACK_TAB(s);
+                for (line = 0; line < 240; line++) {
+                        const ppu_line_state_t *const l = &f->line[_line_src[line]];
+                        t[line] = l->mask ? back[_set_of[_line_src[line]]] : _rgb[l->x & 0x3Fu];
+                }
+        }
+        st->back_tab = (uint8_t)tab;
+}
+
 static inline int
 _row_fits(int q, int row, const uint16_t *p, const uint16_t *a, uint32_t m)
 {
@@ -955,7 +1047,8 @@ _row_take(int q, int row, const uint16_t *p, const uint16_t *a, uint32_t m)
 #ifdef PPU_NO_M2
                 (void)a; (void)m;
 #else
-                _cp4(_rowa[q][row], a);
+                if (m)
+                        _cp4(_rowa[q][row], a);
                 _rowm[q][row] = m;
 #endif
         }
@@ -982,7 +1075,8 @@ _row_take2(int q, int row, const uint16_t *p, const uint16_t *a, uint32_t m)
 #ifdef PPU_NO_M2
                 (void)a; (void)m;
 #else
-                _cp4(_rowa2[q][row], a);
+                if (m)
+                        _cp4(_rowa2[q][row], a);
                 _rowm2[q][row] = m;
 #endif
                 _has_alt = 1;
@@ -998,6 +1092,7 @@ _row_pages(const ppu_frame_t *f, const ppu_line_state_t *bg)
         int line, i, q, row;
         int prev_q = -1, prev_row = -1, prev_nb = -1;
         uint8_t prev_alt = 0;
+        uint32_t set = 0, last_set = 0;
         int left = 0;                   /* lines still to come of the last row seen */
 
         memset(_rowseen, 0, sizeof _rowseen);
@@ -1036,11 +1131,14 @@ _row_pages(const ppu_frame_t *f, const ppu_line_state_t *bg)
                         const int bs = (l->ctrl & 0x10) ? 4 : 0;
                         prev_l = l;
                         prev_row = -1;
+                        if (_nsets > 1)
+                                set = (uint32_t)_set_of[_line_src[line]] << 8;
                         if (l->dp[bs] != last[0] || l->dp[bs + 1] != last[1] ||
-                            l->dp[bs + 2] != last[2] || l->dp[bs + 3] != last[3]) {
+                            l->dp[bs + 2] != last[2] || l->dp[bs + 3] != last[3] || set != last_set) {
+                                last_set = set;
                                 for (i = 0; i < 4; i++) {
                                         last[i] = l->dp[bs + i];
-                                        p[i] = (uint16_t)_need_page_bg(last[i]);
+                                        p[i] = (uint16_t)(_need_page_bg(last[i]) | set);
                                 }
                                 if (l == bg) {
                                         /* rows no line shows: the first pages */
@@ -1082,7 +1180,7 @@ _row_pages(const ppu_frame_t *f, const ppu_line_state_t *bg)
                                 const int bs = (l->ctrl & 0x10) ? 4 : 0;
                                 const uint8_t *const *alt = f->m2[l->mset & 7][bs >> 2][l->mset >> 7];
                                 for (i = 0; i < 4; i++)
-                                        a[i] = (uint16_t)_need_page_bg(alt[i]);
+                                        a[i] = (uint16_t)(_need_page_bg(alt[i]) | set);
                                 _m2frame = 1;
                         }
 #endif
@@ -1157,11 +1255,14 @@ video_build(const ppu_frame_t *f)
                 const ppu_line_state_t *cur = &f->line[0];
                 uint16_t cur_v = cur->v;
                 int cur_idx = 0;
+                _nsets = 0;
                 for (line = 0; line < 240; line++) {
                         if (f->rec[line]) {
                                 cur = &f->line[line];
                                 cur_v = cur->v;
                                 cur_idx = line;
+                                if (cur->mask)
+                                        _set_of[line] = _set_find(f->rec[line] - 1u, cur->mask & 0xE1u);
                         } else if (cur->mask) {
                                 uint16_t v = incr_y_v(cur_v);
                                 cur_v = (uint16_t)((v & ~0x041F) | (cur->t & 0x041F));
@@ -1174,6 +1275,8 @@ video_build(const ppu_frame_t *f)
         }
         if (bg == NULL)
                 bg = &f->line[0];
+        if (!_nsets)
+                (void)_set_find(0, 0);
         _row_pages(f, bg);
         _build_map(s, f, bg);
         if (_has_alt) {
@@ -1234,17 +1337,21 @@ video_build(const ppu_frame_t *f)
                 int x0 = 999, y0 = 999, x1 = -1, y1 = -1;
                 for (i = 63; i >= 0; i--) {
                         const uint8_t *o = f->oam + i * 4;
-                        const int y = o[0] + 1;
+                        const int top = o[0] + 1;
+                        int y = top;
                         const ppu_line_state_t *l;
                         uint32_t tile, slot, idx;
                         uint16_t *c;
-                        if (y >= 240)
+                        /* its first line with sprites on (Micro Machines turns the picture
+                         * on again in the middle of its box) */
+                        while (y < 240 && y < top + h && !(f->line[_line_src[y]].mask & 0x10))
+                                y++;
+                        if (y >= 240 || y == top + h)
                                 continue;
                         l = &f->line[_line_src[y]];
-                        if (!(l->mask & 0x10))
-                                continue;
                         {
-                                int sy, sh = h;
+                                int sy, sh = top + h - y;
+                                uint32_t r0;            /* the first of its rows to draw */
                                 if (h == 16) {
                                         tile = o[1] & 0xFE;
                                         slot = (o[1] & 1) * 4 + (tile >> 6);
@@ -1254,9 +1361,9 @@ video_build(const ppu_frame_t *f)
                                 }
                                 {
                                         const uint8_t *const dp0 = ppu_line_spr(f, l)[slot];
-                                        const int ye = y + h - 1 < 240 ? y + h - 1 : 239;
+                                        const int ye = top + h - 1 < 240 ? top + h - 1 : 239;
                                         /* no line record inside the sprite: the same state on all its lines */
-                                        for (sy = _line_src[ye] == _line_src[y] ? 240 : y + 1; sy < y + h && sy < 240; sy++) {
+                                        for (sy = _line_src[ye] == _line_src[y] ? 240 : y + 1; sy < top + h && sy < 240; sy++) {
                                                 const ppu_line_state_t *ls = &f->line[_line_src[sy]];
                                                 if (!(ls->mask & 0x10) || ppu_line_spr(f, ls)[slot] != dp0) {
                                                         sh = sy - y;
@@ -1264,10 +1371,11 @@ video_build(const ppu_frame_t *f)
                                                 }
                                         }
                                 }
+                                r0 = (uint32_t)((o[2] & 0x80) ? top + h - y - sh : y - top);
                                 c = cmd + n * 16;
                                 c[1] = 0;
                                 c[2] = 0x0080;                       /* 4 bpp bank, no end codes */
-                                c[3] = (uint16_t)(((o[2] & 0x20) ? 0x4000 : 0) | (64 + (o[2] & 3) * 16));
+                                c[3] = (uint16_t)(((o[2] & 0x20) ? 0x4000 : 0) | (SPR_CRAM + (uint32_t)_set_of[_line_src[y]] * 64 + (o[2] & 3) * 16));
                                 if (_wide) {
                                         const uint32_t sx = o[3];
                                         const uint32_t ma = _wm[sx][0], mb = _wm[sx][1], mc = _wm[sx][2];
@@ -1277,8 +1385,7 @@ video_build(const ppu_frame_t *f)
                                         volatile uint32_t *dst = (volatile uint32_t *)VDP1_VRAM(waddr);
                                         const int hflip = (o[2] & 0x40) != 0;
                                         int r;
-                                        if ((o[2] & 0x80) && sh < h)
-                                                src += (uint32_t)(h - sh);
+                                        src += r0;
                                         for (r = 0; r < sh; r++) {
                                                 uint32_t row = src[r];
                                                 if (row == 0u) {
@@ -1303,9 +1410,16 @@ video_build(const ppu_frame_t *f)
                                         idx = _need_page_spr(ppu_line_spr(f, l)[slot]);
                                         c[0] = (uint16_t)(((o[2] & 0x40) ? 0x10 : 0) | ((o[2] & 0x80) ? 0x20 : 0));
                                         {
-                                                uint32_t caddr = V1_CHARS + idx * 2048 + (tile & 63) * 32;
-                                                if ((o[2] & 0x80) && sh < h)
-                                                        caddr += (uint32_t)(h - sh) * 4u;
+                                                uint32_t caddr = V1_CHARS + idx * 2048 + (tile & 63) * 32 + r0 * 4u;
+                                                if (r0 & 1u) {
+                                                        /* VDP1 starts at 8 bytes, two rows: a copy */
+                                                        const uint32_t *src = (const uint32_t *)((uintptr_t)(_pool_mem + _page_index(ppu_line_spr(f, l)[slot]) * PPU_PAGE_BYTES + (tile & 63u) * 32u) | 0x20000000UL) + r0;
+                                                        volatile uint32_t *dst;
+                                                        caddr = V1_WIDE(s) + (uint32_t)n * 128u;
+                                                        dst = (volatile uint32_t *)VDP1_VRAM(caddr);
+                                                        for (sy = 0; sy < sh; sy++)
+                                                                dst[sy] = src[sy];
+                                                }
                                                 c[4] = (uint16_t)(caddr >> 3);
                                         }
                                         c[5] = (uint16_t)((1 << 8) | sh);
@@ -1335,19 +1449,7 @@ video_build(const ppu_frame_t *f)
                 scu_dma_transfer(1, (void *)VDP1_VRAM(V1_LIST(s)), cmd, (uint32_t)(n + 1) * 32);
         }
 
-        /* Colours (with $2001 grayscale + R/G/B emphasis) */
-        {
-                const uint8_t mask = bg->mask;
-                const uint8_t cmask = (mask & 0x01) ? 0x30u : 0x3Fu;
-                /* $2001 bits 5-7 (emphasis) pick one of 8 palettes, each
-                 * decoded from the 2C02's attenuated signal */
-                const uint16_t *rgb = _rgb + (uint32_t)(mask >> 5) * 64u;
-                for (i = 0; i < 16; i++) {
-                        st->cram[i] = rgb[f->palette[(i >> 2) * 4 + (i & 3)] & cmask];
-                        st->cram[16 + i] = rgb[f->palette[16 + (i >> 2) * 4 + (i & 3)] & cmask];
-                }
-                st->back = rgb[f->palette[0] & cmask];
-        }
+        _colours(s, f, st);
         st->left_clip = (uint8_t)((~bg->mask >> 1) & 3u);
         scu_dma_transfer_wait(1);
 }
@@ -1506,14 +1608,20 @@ video_vblank(void)
                 const uint16_t ap = (uint16_t)(ALT_REG(s) | (ALT_REG(s) << 8));
                 int p, i;
 
-                for (p = 0; p < 4; p++) {
-                        for (i = 1; i < 4; i++) {
-                                cram[p * 16 + i] = st->cram[p * 4 + i];
-                                cram[64 + p * 16 + i] = st->cram[16 + p * 4 + i];
+                {
+                        const volatile uint16_t *c = SLOT_COL(s);
+                        for (p = 0; p < st->sets * 4; p++) {
+                                for (i = 1; i < 4; i++) {
+                                        cram[p * 16 + i] = c[i];
+                                        cram[SPR_CRAM + p * 16 + i] = c[16 + i];
+                                }
+                                c += (p & 3) == 3 ? 20 : 4;     /* (the next palette, set) */
                         }
                 }
-                if (!_alarm)
+                if (!_alarm) {
                         *(volatile uint16_t *)BACK_SCREEN = st->back;
+                        _back_from(st->back_tab ? BACK_TAB(s) : BACK_SCREEN, st->back_tab);
+                }
                 VDP2_REG16(0x040) = mp;                       /* MPABN0 */
                 VDP2_REG16(0x042) = ap;                       /* MPCDN0: second map */
                 VDP2_REG16(0x0A0) = (uint16_t)((ls >> 17) & 7);   /* LSTA0U */

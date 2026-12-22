@@ -2330,9 +2330,15 @@ static uint8_t pad_read(nes_t *n, int port)
 {
     uint8_t r;
     if (n->pad_strobe)
-        return (uint8_t)(0x40 | (n->pad[port] & 1));
-    r = n->pad_shift[port] & 1;
-    n->pad_shift[port] = (uint8_t)((n->pad_shift[port] >> 1) | 0x80);
+        r = n->pad[port] & 1;
+    else {
+        r = n->pad_shift[port] & 1;
+        n->pad_shift[port] = (uint8_t)((n->pad_shift[port] >> 1) | 0x80);
+    }
+    /* The microphone: $4016 bit 2. Games look for a bit that changes, some many times in a
+     * row (Zelda: 40), some once a frame, so it is noise: by the time of the read. */
+    if (n->mic && !port)
+        r |= (uint8_t)(((n->cpu.cycles * 0x9E3779B1u) >> 29) & 4u);
     return (uint8_t)(0x40 | r);
 }
 
@@ -2405,19 +2411,24 @@ static void mmc3_retime(nes_t *n);
  * turns rendering on goes through C, which catches up.) */
 static void fastw_arm(nes_t *n, uint32_t nb)
 {
-    if (n->hit_pending)
-        return;
+    if (n->hit_pending || (n->ppu.pal_multi && nb <= 240u))
+        return;                              /* (or: each line's colour counts, ppu_off_colour) */
     ppu_fastw.chr_c = n->tile_loop;
     ppu_fastw_arm(&n->ppu, nb > 240 ? at_dot(n, 261u * 341u)       /* (pre-render line) */
                            : !ppu_rendering(&n->ppu) ? bcycle(n, 240) : bcycle(n, nb));
 }
 
+static uint8_t oam_busy(nes_t *n);           /* (at the end of the file) */
 static uint8_t bus_read(void *ctx, uint16_t a)
 {
     nes_t *n = ctx;
     if (a >= 0x2000 && a < 0x4000) {
         uint8_t r;
         ppu_sync_hot(n);
+        if (!(a & 4))                        /* ($2002) */
+            return ppu_read(&n->ppu, a);
+        if ((a & 7) == 4 && n->next_boundary - 1u < 240u && ppu_rendering(&n->ppu))
+            return oam_busy(n);
         r = ppu_read(&n->ppu, a);
         /* (a bank switch turned the core's own access off, and a game reading
          * a nametable writes nothing that turns it on again) */
@@ -2569,11 +2580,15 @@ static __attribute__((noinline)) void eol_early(nes_t *n)
 /* $2001 late in a visible line (after the dot-256 increment of v): if it
  * turns rendering on, this line's end did not move v (Battletoads: on at
  * dot 273 of line 14, and its sprite 0 hit needs the line it then lands
- * on); if it turns rendering off, the end already happened. */
+ * on); if it turns rendering off, the end already happened.
+ * The write reaches the PPU 11 dots after the store starts (its 4th cycle), so the limit
+ * is a store at dot 245, and it has to be exact: Micro Machines' screens have
+ * theirs at 238-244 (v must move) and from 246 (it must not). */
 static __attribute__((noinline)) void mask_late(nes_t *n, uint8_t v)
 {
     const int was = ppu_rendering(&n->ppu) != 0, now = (v & 0x18) != 0;
-    if (was == now || n->eol_done)
+    if (was == now || n->eol_done ||
+        (n->cpu.cycles - n->cycle_base) * 3u - n->dot_rem - (n->next_boundary - 1u) * 341u < 245u)
         return;
     if (was)
         eol_early(n);
@@ -2703,12 +2718,14 @@ static __attribute__((noinline)) void bus_write_low(nes_t *n, uint16_t a, uint8_
         ppu_sync(n);
         {
             const uint32_t nb = n->next_boundary, r = a & 7u;
+            if (r == 1 && nb - 1u < 240u && !ppu_rendering(&n->ppu) != !(v & 0x18))
+                ppu_pal_split(&n->ppu);
             if (nb - 1u < 240u && (r == 0 || r >= 5) &&
                 (uint32_t)(n->cpu.cycles - bcycle(n, nb - 1)) >= (r == 6 && n->ppu.w ? 76u : 90u))
                 eol_early(n);                /* $2000, $2005-$2007 after dot 270 (v set: see eol_early) */
             else if (r == 1 && nb - 1u < 240u &&
-                     (uint32_t)(n->cpu.cycles - bcycle(n, nb - 1)) >= 86u)
-                mask_late(n, v);             /* rendering switched after dot 258 */
+                     (uint32_t)(n->cpu.cycles - bcycle(n, nb - 1)) >= 80u)
+                mask_late(n, v);             /* rendering switched after dot 256? */
         }
         if (n->m3irq && (a & 7) == 1) {
             mmc3_catch_up(n);                /* clocks only while rendering */
@@ -3997,6 +4014,8 @@ static __attribute__((noinline)) void sync_one_line(nes_t *n)
     if ((uint32_t)(n->chr_at - bcycle(n, nb - 1)) < 8u)
         chr_early(n, nb - 1);
     ppu_record_line(p, (int)nb);
+    if (!(mask & 0x18))
+        p->snap->line[nb].x = ppu_off_colour(p);
     if ((mask & 0x10) && p->any_ovf && !(p->status & 0x20) && p->line_cnt[nb] > 8)
         p->status |= 0x20;
 }
@@ -4101,6 +4120,9 @@ void nes_run_frame_top(nes_t *n, uint8_t *fb, uint32_t pitch)
     if (n->mapper == 5)
         mmc5_frame(n);
 
+    p->pal_cur = 0;
+    if (p->snap && p->snap->pals)
+        p->snap->pals->n = 0;
     /* Lines 0-239 (visible), then the start of line 240 */
     ppu_sync(n);
     run_until(n, at_dot(n, 240 * DOTS_PER_LINE));
@@ -5537,3 +5559,40 @@ static __attribute__((noinline)) uint8_t z2_map_here(const nes_t *n)
     return h == 0xEE1A5E3Fu;
 }
 #endif
+
+/* $2004 while the picture is drawn: not the byte at $2003, but what the PPU itself reads from
+ * its sprite memory at that dot (nesdev wiki, "PPU sprite evaluation"): $FF in dots 1-64;
+ * 65-256: the search for the next line's sprites; 257-320: those it found, 8 dots each (empty:
+ * $FF); then the first of them. Micro Machines locks itself to the picture with it:
+ * eight times, a line apart, BIT $2004 / BMI takes a cycle more if bit 7 is set, until the
+ * read is at dot 320. Without it all that follows moved with its wait for
+ * sprite 0, by up to 21 dots, and its splits jumped up and down. */
+#define OAM_READ_DOT 10u                     /* BIT abs reads in its 4th cycle */
+static __attribute__((noinline)) uint8_t oam_busy(nes_t *n)
+{
+    const uint8_t *const o = n->ppu.oam;
+    const uint32_t h = (n->ppu.ctrl & 0x20) ? 16 : 8;
+    uint32_t line = n->next_boundary - 1u, d, i, k = 0, found[8], t = 65;
+    uint8_t r = 0xFF;
+    d = (n->cpu.cycles - n->cycle_base) * 3u - n->dot_rem - line * 341u + OAM_READ_DOT;
+    if (d > 341u) {
+        d -= 341u;
+        line++;
+    }
+    if (d == 0 || d > 64u) {
+        for (i = 0; i < 64u; i++) {
+            const uint32_t in = line - o[i * 4] < h && k < 8u;
+            if (d >= t && d < t + (in ? 8u : 2u))
+                r = o[i * 4 + (d - t) / 2u];
+            t += in ? 8u : 2u;
+            if (in)
+                found[k++] = i * 4;
+        }
+        if (d > 256u || d == 0) {
+            const uint32_t slot = d > 256u && d < 321u ? (d - 257u) / 8u : 0, b = d > 256u && d < 321u ? (d - 257u) & 7u : 0;
+            r = slot < k ? o[found[slot] + (b < 3u ? b : 3u)] : slot == k && b == 0 ? o[252] : 0xFF;
+        }
+    }
+    n->ppu.open_bus = r;
+    return r;
+}

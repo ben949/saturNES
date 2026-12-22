@@ -167,6 +167,7 @@ struct nes {
     uint8_t   pad[2];          /* current button state, set by the frontend */
     uint8_t   pad_shift[2];
     uint8_t   pad_strobe;
+    uint8_t   mic;             /* noise at the second pad's microphone (disk games: set by the frontend) */
 
     /* Called at the start of vblank, once the frame snapshot (ppu.snap) and
      * the APU log (alog) are complete. The frontend draws it (or hands it to another CPU) and may

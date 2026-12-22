@@ -2216,7 +2216,14 @@ _read_pad(int port)
         if (s & (PERIPHERAL_DIGITAL_L | PERIPHERAL_DIGITAL_R))
                 return 0;
 
-        if (s & (PERIPHERAL_DIGITAL_B | PERIPHERAL_DIGITAL_C)) b |= NES_A;
+        /* (disk games: C is noise at the Famicom's microphone, not A) */
+        if (s & PERIPHERAL_DIGITAL_B)     b |= NES_A;
+        if (s & PERIPHERAL_DIGITAL_C) {
+                if (_nes.mapper == 20)
+                        _nes.mic = 1;
+                else
+                        b |= NES_A;
+        }
         /* (X and Z are the emulator's too: X+Z changes a disk's side) */
         if (s & PERIPHERAL_DIGITAL_A)     b |= NES_B;
         if (s & PERIPHERAL_DIGITAL_Y)     b |= NES_SELECT;
@@ -2846,6 +2853,13 @@ _run_game(const game_t *g)
         _vjob = -1;
         _vworking = -1;
         _snap_w = 0;
+        {
+                int k;
+                for (k = 0; k < NSNAP; k++) {
+                        _snap[k].pals = VIDEO_LW_PALS(k);
+                        _snap[k].pals->n = 0;
+                }
+        }
         _nes.ppu.snap = &_snap[0];
         _nes.alog = &_alog;
         _nes.on_frame = _on_frame;
@@ -2913,6 +2927,7 @@ _run_game(const game_t *g)
                         video_text_clear(25, 5, 30);
                         _msg_until = 0;
                 }
+                _nes.mic = 0;                   /* (either pad's C sets it) */
                 _nes.pad[0] = _read_pad(0);
                 _nes.pad[1] = _read_pad(1);
 

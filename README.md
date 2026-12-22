@@ -13,13 +13,14 @@ DISCLAIMER: This emulator has not been thorougly tested even on hardware, and em
 
 | Saturn pad | Does |
 |---|---|
-| B or C | NES A |
+| B or C | NES A (disk games: only B) |
 | A | NES B |
 | Y | Select |
 | Start | Start |
 | R + X | Save state |
 | R + Y | Load state |
 | X + Z | Switch disk sides (disk games) |
+| C (disk games) | Noise into the Famicom's microphone, for example against Pols Voice in Zelda |
 | L + R | Statistics on / off |
 | A + B + C + Start | Save, and back to the game list |
 

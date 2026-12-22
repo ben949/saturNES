@@ -24,6 +24,11 @@ void video_text_grid(const uint8_t grid[TEXT_ROWS][TEXT_COLS]);
 void video_text_line(int row, int col, const char *s);   /* on black, direct */
 void video_text_clear(int row, int col, int n);
 
+/* 8 KB of low work RAM for the video (0xD6000-0xD8000 of it): video.c's tables, and the
+ * palettes of each frame snapshot (main.c: ppu_frame_t.pals) */
+#define VIDEO_LW            0x002D6000UL
+#define VIDEO_LW_PALS(k)    ((ppu_pals_t *)(VIDEO_LW + 0x900UL + (uint32_t)(k) * 0x100UL))
+
 /* Full width (the NES picture stretched across the 4:3 screen) or not;
  * taken up at the next video_game_begin. */
 void video_set_wide(int on);

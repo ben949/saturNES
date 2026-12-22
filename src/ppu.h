@@ -78,9 +78,19 @@ enum { PPU_MIRROR_SINGLE_A, PPU_MIRROR_SINGLE_B, PPU_MIRROR_VERTICAL, PPU_MIRROR
  * from CHR ROM (J.Y. ROM nametables): nt_phys 0-1 CIRAM, 2-3 these */
 #define PPU_NT_PAGES 4
 
+/* Palettes of one frame: a game that turns rendering off on the way down the screen can
+ * change them there (Micro Machines). n = 0: only ppu_frame_t.palette. Else a line
+ * recorded with rendering on has pal[rec[line] - 1]. */
+#define PPU_PALS 4
+typedef struct ppu_pals {
+    uint8_t n;
+    uint8_t pal[PPU_PALS][32] __attribute__((aligned(4)));   /* (copied by words) */
+} ppu_pals_t;
+
 typedef struct ppu_frame {
     /* Line states are only recorded when something changed since the line
-     * before (rec[line] = 1); ppu_frame_expand() fills in the others. */
+     * before (rec[line] = 1 + its palette, ppu_pals_t); ppu_frame_expand() fills in the others.
+     * With rendering off (mask 0) x is the colour the line shows. */
     ppu_line_state_t line[240];
     uint8_t  rec[240] __attribute__((aligned(4)));
     uint8_t  ciram[PPU_NT_PAGES * 0x400] __attribute__((aligned(4)));
@@ -92,6 +102,7 @@ typedef struct ppu_frame {
     uint8_t  oam[256] __attribute__((aligned(4)));
     uint8_t  palette[32] __attribute__((aligned(4)));
     uint8_t  spr_ctrl;         /* $2000 at capture (sprite size for the lists) */
+    struct ppu_pals *pals;     /* the palettes of a frame that changes them on the way down (0: not kept) */
 #ifndef PPU_NO_SW_RENDER
     /* per-line sprite lists, built by the drawing side (ppu_frame_prepare) */
     uint8_t  spr_count[240] __attribute__((aligned(4)));
@@ -160,6 +171,8 @@ typedef struct ppu {
 
     /* Sprites per line (for the overflow flag), recounted when OAM changes */
     uint8_t  line_cnt[240] __attribute__((aligned(4)));
+    uint8_t  pal_cur;          /* the palette in use, of snap->pals */
+    uint8_t  pal_multi;        /* the frame before had more than one */
 
 #ifndef PPU_NO_SW_RENDER
     /* Palette of every 16x16 block of each physical nametable as the
@@ -219,6 +232,9 @@ uint32_t ppu_fastw_run(const uint8_t *src, uint8_t val, uint32_t n);
 /* Each of the 4 nametables to CIRAM page a, b, c, d (0 or 1) */
 void    ppu_set_nt(ppu_t *p, int a, int b, int c, int d);  /* pages 0-3 */
 void    ppu_map_spr(ppu_t *p, int slot, uint8_t *raw, int32_t key);   /* MMC5 sprite banks */
+/* Rendering is about to be turned on or off within the picture: is there a new palette? */
+void    ppu_pal_split(ppu_t *p);
+uint8_t ppu_off_colour(const ppu_t *p);
 void    ppu_rerecord_line(ppu_t *p, int line, uint16_t v);
 void    ppu_nt_poke(ppu_t *p, int page, uint32_t off, uint8_t v);
 void    ppu_load_nt(ppu_t *p, int page, const uint8_t *src);   /* fill page 2-3 (ROM) */
@@ -300,7 +316,7 @@ static inline void ppu_record_line(ppu_t *p, int line)
 #endif
     ls->mset = p->spr_sep ? ppu_spr_set_index(p, line) : 0;
 #endif
-    p->snap->rec[line] = 1;
+    p->snap->rec[line] = (uint8_t)(1u + p->pal_cur);
     p->line_dirty = 0;
 }
 
