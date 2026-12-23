@@ -36,6 +36,10 @@ In the game list, C opens the saves and X, Y or Z opens the settings.
 2. Press A + B + C + Start, and wait for the game list to come back.
 3. Now you can switch off.
 
+Saves go to a backup cartridge if there is one, otherwise to the Saturn's own memory. If the cartridge is full, the Saturn's own memory is used for what does not fit; the saves screen lists both. A cartridge that is not formatted is left alone.
+
+On a SAROO the saves are in its 8 MB memory for all programs (`SAROO/SS_MEMS.BIN` on the SD card), which has room for 448 saves and states. Saves from older versions of saturNES, which had only 64 KB, are copied there once; the old ones stay where they were (`SS_SAVE.BIN`).
+
 This goes for battery saves and Famicom Disk System saves. Save states (R + X) are written straight away.
 
 ## Which cartridge do I need?

@@ -34,6 +34,13 @@ int      save_unpack(const uint8_t *in, uint32_t len, uint8_t *ram);
  * blocks is made from the saves. mem: where that memory is; anything
  * else there is left alone. Returns 1 if something was put right. */
 int      saroo_repair(volatile uint8_t *mem);
+/* The same for its 8 MB for all programs (mem: 0x10000 further on): names that lead to no save are
+ * taken out, saves that lost their name get it back, the list of used blocks is made anew. work:
+ * 2,072 bytes. Returns 1 if something was put right, 0 if not, -1 if it is not there (or the card
+ * did not answer). Unless that, first (12 bytes) is a save's name or empty: bup_dir() has to be
+ * called with it at once, the firmware's idea of what is loaded is wrong before that. */
+int      saroo_repair_mems(volatile uint8_t *mem, uint8_t *work, char *first);
+int      saroo_mems_full(volatile uint8_t *mem);   /* no room for another name? */
 
 /* General-purpose packing for save states (LZ77): out needs len + len / 8
  * + 8 bytes; work: 8 KB (2-byte aligned). Unpack returns the unpacked

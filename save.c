@@ -385,6 +385,238 @@ int saroo_repair(volatile uint8_t *mem)
     return changed;
 }
 
+/* ---- The SAROO's 8 MB for all programs (SS_MEMS.BIN, "cartridge") ----
+ * In its memory, at mem: 8 KB of header: "SaroMems", u32 size, $0C u16 free blocks, $10 used
+ * blocks (a bit each, 8064 blocks of 1 KB, 0-7 are this header), $400 448 names of 16 bytes
+ * (name 11, $0E the save's first block). Then at $2000 the one first block looked at last.
+ * A first block: name (11), $0C size, $10 comment, $1C date, $40 the data itself (up to 960
+ * bytes) or a u16 for each block of it. The rest is on the card, read and written by commands
+ * to its processor. (From the firmware's source, Firm_Saturn/game_save.c.) */
+#define MEMS_FIRST   0x2000
+#define MEMS_BLOCKS  8064u
+#define MEMS_SLOTS   448u
+#ifndef SAROO_CMD                        /* (tests bring their own) */
+#define SAROO_CMD(cmd, arg) saroo_cmd(cmd, arg)
+#define SS_CMD (*(volatile uint16_t *)0x25897010UL)
+#define SS_ARG (*(volatile uint16_t *)0x25897014UL)
+static int saroo_cmd(unsigned cmd, unsigned arg)
+{
+    uint32_t n;
+    SS_ARG = (uint16_t)arg;
+    SS_CMD = (uint16_t)cmd;
+    for (n = 0; n < 4000000u; n++)       /* (some seconds) */
+        if (SS_CMD == 0)
+            return 1;
+    return 0;
+}
+#endif
+#define SSCMD_LMEMS  0x0B                /* a block from the card; + 0x8000: a first block */
+#define SSCMD_SMEMS  0x0C                /* to the card: 1 = the header */
+
+static uint32_t be32(volatile uint8_t *p) { return (be16(p) << 16) | be16(p + 2); }
+static int bit_get(const volatile uint8_t *m, uint32_t i) { return (m[i >> 3] >> (i & 7)) & 1; }
+static void bit_set(uint8_t *m, uint32_t i) { m[i >> 3] |= (uint8_t)(1u << (i & 7)); }
+
+/* First block b from the card to MEMS_FIRST. Did it really come? */
+static int mems_fetch(volatile uint8_t *mem, uint32_t b)
+{
+    static const uint8_t mark[4] = { 0xA7, 0x5C, 0x39, 0xE1 };
+    volatile uint8_t *const p = mem + MEMS_FIRST + 0x3FC;
+    uint8_t old[4];
+    int i, same = 0, done;
+    for (i = 0; i < 4; i++) {
+        old[i] = p[i];
+        p[i] = mark[i];
+    }
+    done = SAROO_CMD(SSCMD_LMEMS, 0x8000u | b);
+    for (i = 0; i < 4; i++)
+        same += p[i] == mark[i];
+    if (done && same != 4)
+        return 1;
+    for (i = 0; i < 4; i++)
+        p[i] = old[i];
+    return 0;
+}
+
+/* Are the size and the blocks of the save there possible? Then mine = its blocks. */
+static int mems_save(volatile uint8_t *mem, uint32_t b, uint8_t *mine)
+{
+    volatile uint8_t *const p = mem + MEMS_FIRST;
+    const uint32_t size = be32(p + 0x0C);
+    uint32_t i, k, n = size <= 960 ? 0 : (size + 1023) / 1024;
+    if (size > 480u * 1024)
+        return 0;
+    for (i = 0; i < MEMS_BLOCKS / 8; i++)
+        mine[i] = 0;
+    bit_set(mine, b);
+    for (i = 0; i < n; i++) {
+        k = be16(p + 0x40 + i * 2);
+        if (k < 8 || k >= MEMS_BLOCKS || bit_get(mine, k))
+            return 0;
+        bit_set(mine, k);
+    }
+    return 1;
+}
+
+static int same11(volatile uint8_t *a, volatile uint8_t *b)
+{
+    int i;
+    for (i = 0; i < 11; i++)
+        if (a[i] != b[i])
+            return 0;
+    return 1;
+}
+
+/* A block that is marked as used but belongs to no save: the first block of one whose name
+ * was lost? Strict: it is made of zeros where the firmware leaves them, and its blocks are
+ * marked as used and belong to nobody either. */
+static int mems_lost(volatile uint8_t *mem, uint32_t b, const uint8_t *used, uint8_t *mine)
+{
+    volatile uint8_t *const p = mem + MEMS_FIRST;
+    const uint32_t size = be32(p + 0x0C);
+    uint32_t i, end = 0;
+    for (i = 0; i < 11; i++) {
+        if (p[i] == 0)
+            end = 1;
+        else if (end || p[i] <= 0x20 || p[i] > 0x7E)
+            return 0;
+    }
+    if (p[0] == 0 || p[0x0B] != 0 || size == 0 || p[0x1A] != 0)
+        return 0;
+    for (i = 0x20; i < 0x40; i++)
+        if (p[i] != 0)
+            return 0;
+    if (!mems_save(mem, b, mine))
+        return 0;
+    for (i = 0x40 + (size <= 960 ? size : (size + 1023) / 1024 * 2); i < 0x400; i++)
+        if (p[i] != 0)
+            return 0;
+    for (i = 0; i < MEMS_BLOCKS / 8; i++)
+        if (mine[i] & (uint8_t)(used[i] | ~mem[0x10 + i]))
+            return 0;
+    for (i = 0; i < MEMS_SLOTS; i++)
+        if (same11(mem + 0x400 + i * 16, p))
+            return 0;
+    return 1;
+}
+
+int saroo_repair_mems(volatile uint8_t *mem, uint8_t *work, char *first)
+{
+    static const char magic[] = "SaroMems\0\200\0";
+    uint8_t *const used = work, *const mine = work + MEMS_BLOCKS / 8;
+    uint8_t *const bad = work + 2 * (MEMS_BLOCKS / 8);
+    uint32_t i, k, n, lost = 0;
+    int changed = 0;
+
+    first[0] = 0;
+    for (i = 0; i < 12; i++)
+        if (mem[i] != (uint8_t)magic[i])
+            return -1;
+    for (i = 0; i < MEMS_BLOCKS / 8; i++)
+        used[i] = 0;
+    for (i = 0; i < MEMS_SLOTS / 8; i++)
+        bad[i] = 0;
+    used[0] = 0xFF;                          /* the header itself */
+
+    /* the saves that have a name: nothing is changed before all have been read */
+    for (i = 0; i < MEMS_SLOTS; i++) {
+        volatile uint8_t *const e = mem + 0x400 + i * 16;
+        int ok = 0;
+        if (e[0] == 0)
+            continue;
+        k = be16(e + 0x0E);
+        if (k >= 8 && k < MEMS_BLOCKS) {
+            if (!mems_fetch(mem, k))
+                return -1;                   /* (the card does not answer: hands off) */
+            ok = same11(e, mem + MEMS_FIRST) && mems_save(mem, k, mine);
+        }
+        if (!ok)
+            bit_set(bad, i);
+        else
+            for (n = 0; n < MEMS_BLOCKS / 8; n++)
+                used[n] |= mine[n];
+    }
+    /* A name that leads to no save is taken out: the firmware would write over whatever is there */
+    for (i = 0; i < MEMS_SLOTS; i++)
+        if (bit_get(bad, i)) {
+            for (n = 0; n < 16; n++)
+                mem[0x400 + i * 16 + n] = 0;
+            changed = 1;
+        }
+
+    /* and the other way round: saves whose name is gone (not if there is too much to read) */
+    for (i = 8; i < MEMS_BLOCKS; i++)
+        lost += bit_get(mem + 0x10, i) && !bit_get(used, i);
+    for (i = 8; lost && i < MEMS_BLOCKS; i++) {
+        if (!bit_get(mem + 0x10, i) || bit_get(used, i))
+            continue;
+        if (lost > 1024) {
+            bit_set(used, i);                /* (left as it is) */
+            continue;
+        }
+        if (!mems_fetch(mem, i))
+            return -1;
+        if (!mems_lost(mem, i, used, mine))
+            continue;
+        for (k = 0; k < MEMS_SLOTS && mem[0x400 + k * 16]; k++)
+            ;
+        if (k == MEMS_SLOTS)
+            break;
+        for (n = 0; n < 11; n++)
+            mem[0x400 + k * 16 + n] = mem[MEMS_FIRST + n];
+        mem[0x40E + k * 16] = (uint8_t)(i >> 8);
+        mem[0x40F + k * 16] = (uint8_t)i;
+        for (n = 0; n < MEMS_BLOCKS / 8; n++)
+            used[n] |= mine[n];
+        changed = 1;
+    }
+
+    for (n = MEMS_BLOCKS, i = 0; i < MEMS_BLOCKS / 8; i++) {
+        for (k = used[i]; k; k &= k - 1)
+            n--;
+        if (mem[0x10 + i] != used[i]) {
+            mem[0x10 + i] = used[i];
+            changed = 1;
+        }
+    }
+    if (be16(mem + 0x0C) != n) {
+        mem[0x0C] = (uint8_t)(n >> 8);
+        mem[0x0D] = (uint8_t)n;
+        changed = 1;
+    }
+    if (changed)
+        (void)SAROO_CMD(SSCMD_SMEMS, 1);
+
+    /* The firmware remembers which first block is loaded. So that it is right about that: the
+     * first save's now, and the caller looks for that name (first); without any save, the block
+     * the next one will get. */
+    for (k = 0; k < MEMS_SLOTS && mem[0x400 + k * 16] == 0; k++)
+        ;
+    if (k < MEMS_SLOTS) {
+        for (n = 0; n < 11; n++)
+            first[n] = (char)mem[0x400 + k * 16 + n];
+        first[11] = 0;
+        k = be16(mem + 0x40E + k * 16);
+    } else {
+        for (k = 8; k < MEMS_BLOCKS - 1 && bit_get(used, k); k++)
+            ;
+    }
+    (void)mems_fetch(mem, k);
+    return changed;
+}
+
+/* The firmware does not notice that all names are taken, and writes into the list of used blocks. */
+int saroo_mems_full(volatile uint8_t *mem)
+{
+    uint32_t i;
+    if (mem[0] != 'S' || mem[4] != 'M' || mem[7] != 's')
+        return 0;
+    for (i = 0; i < MEMS_SLOTS; i++)
+        if (mem[0x400 + i * 16] == 0)
+            return 0;
+    return 1;
+}
+
 /* ------------------------------------------------------------------------ */
 /* Save states: LZ77. Groups of 8 items after a flag byte (bit set = match);
  * a literal is one byte, a match two: offset - 1 (12 bits), length - 3

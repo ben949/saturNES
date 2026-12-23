@@ -227,7 +227,7 @@ static uint8_t *_fds_diff;               /* what the game changed on its disk */
 #define FDS_PACK_BYTES  0x12400u         /* (state_pack: len + len / 8 + 8) */
 #define STATE_WORK      ((void *)LWRAM(0xD0000))
 #define MAX_GAMES       200
-#define MAX_SAVES       40        /* (64 entries cost 5 KB; the boot needs the room) */
+#define MAX_SAVES       448       /* shown in the menu: all that fit in a SAROO's 8 MB */
 #define PAK_NAME        "GAMES.PAK"
 
 #define VDP2_REG16(off) (*(volatile uint16_t *)VDP2(off))
@@ -1675,9 +1675,17 @@ _read_game_list(void)
 static bool _bup_ok;
 static bool _bup_has_internal;
 static bup_device_t _bup_dev = BUP_DEVICE_INTERNAL;   /* where saves go */
-#define _dir            ((bup_directory_t *)LWRAM(0xFE800))  /* menu only */
-/* where a SAROO keeps this program's saves (SAVINFO_ADDR in its firmware) */
+/* With a backup cartridge that is not a SAROO's 8 MB: the internal memory is
+ * there for what does not fit into the cartridge. A file is only on one of them. */
+static bool _bup_two;
+static int32_t _bup_n1;                               /* in the menu's list: those of _bup_dev */
+/* menu only: in SAVE_WORK, whose tables are made again for each game. 16 KB */
+#define _dir            ((bup_directory_t *)LWRAM(0xE0000))
+/* where a SAROO keeps this program's saves (SAVINFO_ADDR in its firmware), and
+ * behind them those of all programs (its "cartridge", 8 MB) */
 #define SAROO_SAVES     ((volatile uint8_t *)0x220A4000UL)
+#define SAROO_MEMS      ((volatile uint8_t *)0x220B4000UL)
+#define _mems_work      ((uint8_t *)LWRAM(0xDE000))     /* 2,072 bytes */
 #define PACKED_BYTES    (SAVE_MAX_PACKED + 256)
 /* (low work RAM, after the game list: high work RAM is full; the packer runs
  * only when a save is written or read) */
@@ -1691,32 +1699,112 @@ static bup_device_t _bup_dev = BUP_DEVICE_INTERNAL;   /* where saves go */
 static const void *_kept_game;
 static const game_t *_save_game;
 
+/* a SAROO's save memory put right, before its functions use it (save.h) */
+static void
+_bup_repair(bup_device_t dev)
+{
+        char first[12];
+        bup_directory_t d;
+
+        if (dev == BUP_DEVICE_INTERNAL)
+                (void)saroo_repair(SAROO_SAVES);
+        else if (saroo_repair_mems(SAROO_MEMS, _mems_work, first) >= 0 && first[0])
+                (void)bup_dir(dev, first, 1, &d);
+}
+
+static bool
+_bup_is_saroo(void)
+{
+        return memcmp((const void *)(uintptr_t)SAROO_MEMS, "SaroMems", 8) == 0;
+}
+
 static void
 _bup_start(void)
 {
-        bup_devices_t devices;
+        /* The BIOS gives two 16-bit words for each device: its number (0: not
+         * there) and its partitions. Yaul's structure has 32 + 32 bits for
+         * that, so its second entry is the BIOS's third, and the cartridge was
+         * never found: its number is the third word. (Yaul subtracts 1 from
+         * some of them: 0xFFFF, should it ever do that here too, is a 0.) */
+        union {
+                bup_devices_t devices;
+                uint16_t word[sizeof(bup_devices_t) / 2];
+        } u;
         bup_stat_t stat;
 
-        bup_init(&_bup, &devices);
-        (void)saroo_repair(SAROO_SAVES);
-        _bup_has_internal = (devices.internal.device != (bup_device_t)-1);
-        /* A backup cartridge wins when there is one: on a SAROO that is its
-         * per-game save file on the SD card, which also survives a flat
-         * clock battery (the internal memory does not). */
-        if (devices.external.device != (bup_device_t)-1) {
-                _bup_dev = BUP_DEVICE_EXTERNAL;
-                _bup_ok = true;
-        } else {
-                _bup_dev = BUP_DEVICE_INTERNAL;
-                _bup_ok = _bup_has_internal;
-        }
-        if (!_bup_ok)
-                return;
-        bup_partition_select(_bup_dev, 0);
-        if (bup_status(_bup_dev, 0, &stat) == BUP_UNFORMAT)
-                bup_format(_bup_dev);
-        if (_bup_dev != BUP_DEVICE_INTERNAL && _bup_has_internal)
+        memset(&u, 0, sizeof(u));
+        bup_init(&_bup, &u.devices);
+        _bup_has_internal = (u.devices.internal.device != (bup_device_t)-1);
+        if (_bup_has_internal) {
+                _bup_repair(BUP_DEVICE_INTERNAL);
                 bup_partition_select(BUP_DEVICE_INTERNAL, 0);
+                if (bup_status(BUP_DEVICE_INTERNAL, 0, &stat) == BUP_UNFORMAT)
+                        bup_format(BUP_DEVICE_INTERNAL);
+        }
+        _bup_dev = BUP_DEVICE_INTERNAL;
+        _bup_ok = _bup_has_internal && bup_status(BUP_DEVICE_INTERNAL, 0, &stat) == BUP_OK;
+        _bup_two = false;
+        /* A backup cartridge wins when there is one: on a SAROO that is 8 MB
+         * on the SD card for all programs (its "internal" memory: 64 KB for each).
+         * One that is not formatted is left alone. */
+        if (u.word[2] != 0 && u.word[2] != 0xFFFF) {
+                bup_partition_select(BUP_DEVICE_EXTERNAL, 0);
+                _bup_repair(BUP_DEVICE_EXTERNAL);
+                if (bup_status(BUP_DEVICE_EXTERNAL, 0, &stat) == BUP_OK) {
+                        _bup_two = _bup_ok && !_bup_is_saroo();
+                        _bup_dev = BUP_DEVICE_EXTERNAL;
+                        _bup_ok = true;
+                }
+        }
+}
+
+/* A file of that name there? Its length to *len. (bup_dir() also finds names that
+ * only begin like it; those of saturNES all have 10 or 11 characters.) */
+static bool
+_bup_find(bup_device_t dev, const char *name, uint32_t *len)
+{
+        bup_directory_t d;
+
+        memset(&d, 0, sizeof(d));
+        if (bup_dir(dev, name, 1, &d) == 0 || strncmp(d.filename, name, 11) != 0)
+                return false;
+        *len = d.data_size;
+        return true;
+}
+
+/* The device where that file is: its length to *len. false: nowhere */
+static bool
+_bup_where(const char *name, bup_device_t *dev, uint32_t *len)
+{
+        if (!_bup_ok)
+                return false;
+        *dev = _bup_dev;
+        if (_bup_find(_bup_dev, name, len))
+                return true;
+        *dev = BUP_DEVICE_INTERNAL;
+        return _bup_two && _bup_find(BUP_DEVICE_INTERNAL, name, len);
+}
+
+/* Room for one more name? */
+static bool
+_bup_name_free(bup_device_t dev)
+{
+        return dev != BUP_DEVICE_EXTERNAL || !saroo_mems_full(SAROO_MEMS);
+}
+
+/* the saves, then the states of dev -> d, room of them at most; how many */
+static int32_t
+_bup_list_on(bup_device_t dev, bup_directory_t *d, int32_t room)
+{
+        static const char *const kinds[2] = { SAVE_PREFIX, "NST" };
+        int32_t n = 0;
+        int k;
+
+        for (k = 0; k < 2 && n < room; k++) {
+                const int32_t m = bup_dir(dev, kinds[k], (uint16_t)(room - n), d + n);
+                n = (m < 0 || m > room - n) ? room : n + m;    /* (negative: more than fit) */
+        }
+        return n;
 }
 
 static int32_t
@@ -1726,15 +1814,9 @@ _bup_list(void)
 
         if (!_bup_ok)
                 return 0;
-        n = bup_dir(_bup_dev, SAVE_PREFIX, MAX_SAVES, _dir);
-        if (n < 0 || n > MAX_SAVES)
-                n = MAX_SAVES;
-        if (n < MAX_SAVES) {                     /* then the save states */
-                int32_t m = bup_dir(_bup_dev, "NST", MAX_SAVES - n, _dir + n);
-                if (m < 0 || m > MAX_SAVES - n)
-                        m = (m < 0) ? 0 : MAX_SAVES - n;
-                n += m;
-        }
+        n = _bup_n1 = _bup_list_on(_bup_dev, _dir, MAX_SAVES);
+        if (_bup_two)
+                n += _bup_list_on(BUP_DEVICE_INTERNAL, _dir + n, MAX_SAVES - n);
         return n;
 }
 
@@ -1753,32 +1835,13 @@ _bup_free_blocks(void)
 static uint32_t
 _save_read(const game_t *g, uint8_t *buf, uint32_t room)
 {
-        int32_t n, i;
+        bup_device_t dev;
+        uint32_t len;
 
-        if (!_bup_ok)
+        if (!_bup_where(g->save_name, &dev, &len) || len > room ||
+            bup_read(dev, g->save_name, buf) != BUP_OK)
                 return 0;
-        n = _bup_list();
-        for (i = 0; i < n; i++) {
-                if (strncmp(_dir[i].filename, g->save_name, 11) == 0 &&
-                    _dir[i].data_size <= room) {
-                        if (bup_read(_bup_dev, g->save_name, buf) != BUP_OK)
-                                return 0;
-                        return _dir[i].data_size;
-                }
-        }
-        /* Saves made before a cartridge was used are in internal memory. */
-        if (_bup_dev != BUP_DEVICE_INTERNAL && _bup_has_internal) {
-                n = bup_dir(BUP_DEVICE_INTERNAL, g->save_name, MAX_SAVES, _dir);
-                if (n > MAX_SAVES)
-                        n = MAX_SAVES;
-                for (i = 0; i < n; i++) {
-                        if (strncmp(_dir[i].filename, g->save_name, 11) == 0 &&
-                            _dir[i].data_size <= room &&
-                            bup_read(BUP_DEVICE_INTERNAL, g->save_name, buf) == BUP_OK)
-                                return _dir[i].data_size;
-                }
-        }
-        return 0;
+        return len;
 }
 
 static bool
@@ -1793,15 +1856,13 @@ static volatile int32_t _last_save_rc __uncached = -1;  /* -1: none yet */
 /* Write `len` bytes at data (with room after them for padding up to
  * `room` bytes) as backup memory file `name`. */
 static bool
-_bup_put(const char *name, const char *comment, uint8_t *data, uint32_t len, uint32_t room)
+_bup_put_on(bup_device_t dev, const char *name, const char *comment, uint8_t *data, uint32_t len, uint32_t room)
 {
         bup_directory_t d, old;
         uint32_t size;
         int32_t n;
         int i;
 
-        if (!_bup_ok)
-                return false;
         /* Write a fixed size where possible: some backup memory drivers (the
          * SAROO's among them) overwrite a save in place using the size of
          * the save already there, which would cut a longer save short. So
@@ -1810,19 +1871,21 @@ _bup_put(const char *name, const char *comment, uint8_t *data, uint32_t len, uin
          * a rounded-up size. */
         size = (len + 255) & ~255u;
         memset(&old, 0, sizeof(old));
-        n = bup_dir(_bup_dev, name, 1, &old);
+        n = bup_dir(dev, name, 1, &old);
         if (n != 0 && strncmp(old.filename, name, 11) == 0) {
                 if (old.data_size >= len && old.data_size <= room)
                         size = old.data_size;
                 else {
                         /* (not if the new one would not fit: then the old one stays) */
                         bup_stat_t st;
-                        if (bup_status(_bup_dev, 0, &st) == BUP_OK &&
-                            st.free_blocks * st.block_size + old.data_size < size + size / 16 + 3 * st.block_size)
+                        if (bup_status(dev, 0, &st) == BUP_OK &&
+                            st.free_blocks * st.block_size + old.data_size < size + size / 8 + 3 * st.block_size)
                                 return false;
-                        bup_delete(_bup_dev, name);
-                        (void)saroo_repair(SAROO_SAVES);   /* (a block it shared is still the other's) */
+                        bup_delete(dev, name);
+                        _bup_repair(dev);   /* (a block it shared is still the other's) */
                 }
+        } else if (!_bup_name_free(dev)) {
+                return false;
         }
         if (size > room)
                 size = room;
@@ -1835,8 +1898,32 @@ _bup_put(const char *name, const char *comment, uint8_t *data, uint32_t len, uin
         d.language = BUP_LANG_ENGLISH;
         d.date = 0;
         d.data_size = len;
-        _last_save_rc = bup_write(_bup_dev, &d, data, BUP_WRITE_MODE_OVERWRITE);
+        _last_save_rc = bup_write(dev, &d, data, BUP_WRITE_MODE_OVERWRITE);
         return _last_save_rc == BUP_OK;
+}
+
+/* Where the file is already, or on the cartridge; if there is no room, on the other one */
+static bool
+_bup_put(const char *name, const char *comment, uint8_t *data, uint32_t len, uint32_t room)
+{
+        bup_device_t was, dev;
+        uint32_t old_len;
+        bool there;
+
+        if (!_bup_ok)
+                return false;
+        there = _bup_where(name, &was, &old_len);
+        dev = there ? was : _bup_dev;
+        if (_bup_put_on(dev, name, comment, data, len, room))
+                return true;
+        if (!_bup_two)
+                return false;
+        dev = (dev == BUP_DEVICE_INTERNAL) ? BUP_DEVICE_EXTERNAL : BUP_DEVICE_INTERNAL;
+        if (!_bup_put_on(dev, name, comment, data, len, room))
+                return false;
+        if (there)
+                bup_delete(was, name);           /* (not twice) */
+        return true;
 }
 
 static bool
@@ -2029,6 +2116,7 @@ _saves_screen(void);
 static struct {
         uint8_t wide;                    /* picture stretched to the full 4:3 width */
         uint8_t small_pool;              /* fewer tile pages, more code space (test) */
+        uint8_t moved;                   /* the saves of the internal memory are here too */
 } _settings;
 #define SMALL_POOL 48
 
@@ -2036,21 +2124,28 @@ static void
 _settings_load(void)
 {
         uint8_t *b = _packed;
+        bup_device_t dev;
+        uint32_t len;
+
         _settings.small_pool = 1;
-        if (!_bup_ok || bup_read(_bup_dev, SETTINGS_FILE, b) != BUP_OK)
+        if (!_bup_where(SETTINGS_FILE, &dev, &len) || len != SETTINGS_BYTES ||
+            bup_read(dev, SETTINGS_FILE, b) != BUP_OK)
                 return;
         if (memcmp(b, "SNSET1", 6) != 0 && memcmp(b, "SNSET2", 6) != 0 &&
             memcmp(b, "SNSET3", 6) != 0)
                 return;
         _settings.wide = b[6] & 1;
+        _settings.moved = b[9] & 1;             /* (0 in files from before that) */
         _settings.small_pool = 1;               /* (no longer a setting) */
 }
 
 static bool
 _settings_save(void)
 {
-        bup_directory_t d, old;
-        int32_t n;
+        bup_directory_t d;
+        bup_device_t dev;
+        uint32_t len;
+        bool there;
 
         if (!_bup_ok)
                 return false;
@@ -2059,18 +2154,70 @@ _settings_save(void)
         _packed[6] = _settings.wide;
         _packed[7] = 1;
         _packed[8] = _settings.small_pool;
-        _packed[9] = 0;
-        /* (fixed size, so overwriting in place keeps it whole) */
-        memset(&old, 0, sizeof(old));
-        n = bup_dir(_bup_dev, SETTINGS_FILE, 1, &old);
-        if (n != 0 && strncmp(old.filename, SETTINGS_FILE, 11) == 0 && old.data_size != SETTINGS_BYTES)
-                bup_delete(_bup_dev, SETTINGS_FILE);
+        _packed[9] = _settings.moved;
         memset(&d, 0, sizeof(d));
         strncpy(d.filename, SETTINGS_FILE, 11);
         memcpy(d.comment, "saturNES", 8);
         d.language = BUP_LANG_ENGLISH;
         d.data_size = SETTINGS_BYTES;
-        return bup_write(_bup_dev, &d, _packed, BUP_WRITE_MODE_OVERWRITE) == BUP_OK;
+        /* (fixed size, so overwriting in place keeps it whole) */
+        there = _bup_where(SETTINGS_FILE, &dev, &len);
+        if (there && len != SETTINGS_BYTES) {
+                bup_delete(dev, SETTINGS_FILE);
+                there = false;
+        }
+        if (!there)
+                dev = _bup_dev;
+        if ((there || _bup_name_free(dev)) &&
+            bup_write(dev, &d, _packed, BUP_WRITE_MODE_OVERWRITE) == BUP_OK)
+                return true;
+        return !there && _bup_two &&
+               bup_write(BUP_DEVICE_INTERNAL, &d, _packed, BUP_WRITE_MODE_OVERWRITE) == BUP_OK;
+}
+
+/* Once: the saves, states and settings of the internal memory (until 2026-12-22 saturNES
+ * used that on a SAROO too) are copied to the cartridge, unless it has its own. The old ones
+ * stay where they are. If something did not fit, it is tried again at the next start. */
+#define MOVE_BUF        STATE_RAW               /* and STATE_PACK behind it: 64 KB */
+#define MOVE_BYTES      0x10000u
+
+static void
+_bup_move(void)
+{
+        static const char *const kinds[3] = { SETTINGS_FILE, SAVE_PREFIX, "NST" };
+        bup_stat_t st;
+        uint32_t len;
+        int32_t n, i;
+        bool all = true;
+        int k;
+
+        if (!_bup_ok || _bup_dev != BUP_DEVICE_EXTERNAL || !_bup_has_internal || _bup_two ||
+            _settings.moved)
+                return;                         /* (a real cartridge: both are used, nothing moves) */
+        for (k = 0; k < 3; k++) {
+                n = bup_dir(BUP_DEVICE_INTERNAL, kinds[k], MAX_SAVES, _dir);
+                if (n < 0 || n > MAX_SAVES)
+                        n = MAX_SAVES;
+                for (i = 0; i < n; i++) {
+                        bup_directory_t *const d = &_dir[i];
+                        if (_bup_find(BUP_DEVICE_EXTERNAL, d->filename, &len))
+                                continue;
+                        if (k != 0)
+                                _show_status("copying the saves", d->comment);
+                        if (d->data_size == 0 || d->data_size > MOVE_BYTES || !_bup_name_free(BUP_DEVICE_EXTERNAL) ||
+                            bup_status(BUP_DEVICE_EXTERNAL, 0, &st) != BUP_OK ||
+                            st.free_blocks * st.block_size < d->data_size + 3 * st.block_size ||
+                            bup_read(BUP_DEVICE_INTERNAL, d->filename, MOVE_BUF) != BUP_OK ||
+                            bup_write(BUP_DEVICE_EXTERNAL, d, MOVE_BUF, BUP_WRITE_MODE_PROTECT) != BUP_OK ||
+                            bup_verify(BUP_DEVICE_EXTERNAL, d->filename, MOVE_BUF) != BUP_OK)
+                                all = false;
+                }
+        }
+        _settings_load();                       /* (perhaps they have just come over) */
+        if (all) {
+                _settings.moved = 1;
+                (void)_settings_save();
+        }
 }
 
 static uint8_t *
@@ -2153,20 +2300,20 @@ _settings_screen(void)
 static void
 _saves_screen(void)
 {
-        /* (low work RAM: high work RAM is full) */
+        /* (low work RAM, behind _dir: high work RAM is full) */
         typedef struct {
                 const char *names[MAX_SAVES];
                 uint16_t blocks[MAX_SAVES];
                 char other[MAX_SAVES][36];      /* (40 name + " state" + NUL = 33) */
         } lists_t;
-        lists_t *const l = (lists_t *)LWRAM(0xDE400);           /* to 0xDEB00 */
+        lists_t *const l = (lists_t *)LWRAM(0xE4000);           /* 18.4 KB */
         const char **const names = l->names;
         uint16_t *const blocks = l->blocks;
         char (*const other)[36] = l->other;
         ui_saves_t s;
         uint16_t before = 0xFFFF;
         uint32_t held = 0;
-        bool redraw = true;
+        bool redraw = true, reread = true;
 
 #ifdef AUTOTEST
         _auto_phase_set(3);
@@ -2179,7 +2326,7 @@ _saves_screen(void)
                 uint16_t now, press;
                 int mv;
 
-                if (redraw) {
+                if (reread) {           /* (with many saves that takes a while) */
                         int32_t n = _bup_list(), i, g;
                         for (i = 0; i < n; i++) {
                                 names[i] = NULL;
@@ -2206,6 +2353,9 @@ _saves_screen(void)
                         s.free_blocks = _bup_free_blocks();
                         s.message = _bup_ok ? NULL : "no backup memory";
                         s.device = (_bup_dev == BUP_DEVICE_EXTERNAL) ? "cartridge" : "internal";
+                        reread = false;
+                }
+                if (redraw) {
                         ui_target_t *t = _canvas_clear();
                         ui_draw_saves(t, &s);
                         _canvas_show();
@@ -2222,15 +2372,16 @@ _saves_screen(void)
 
                 if (s.confirm) {
                         if (press & PERIPHERAL_DIGITAL_A) {
-                                bup_delete(_bup_dev, _dir[s.cursor].filename);
-                                (void)saroo_repair(SAROO_SAVES);
+                                const bup_device_t dev = (s.cursor < _bup_n1) ? _bup_dev : BUP_DEVICE_INTERNAL;
+                                bup_delete(dev, _dir[s.cursor].filename);
+                                _bup_repair(dev);
                                 /* a deleted state is gone from memory too */
                                 if (_state_game != NULL &&
                                     strncmp(_dir[s.cursor].filename,
                                             ((const game_t *)_state_game)->state_name, 11) == 0)
                                         _state_game = NULL;
                                 s.confirm = 0;
-                                redraw = true;
+                                redraw = reread = true;
                         } else if (press & (PERIPHERAL_DIGITAL_B | PERIPHERAL_DIGITAL_C)) {
                                 s.confirm = 0;
                                 redraw = true;
@@ -2866,14 +3017,11 @@ _state_load(const game_t *g)
         _save_job_finish();
         if (_state_game != g) {
                 /* not saved since the game started: the one in backup memory */
-                bup_directory_t d;
-                uint32_t len = 0;
-                memset(&d, 0, sizeof(d));
-                if (_bup_ok && bup_dir(_bup_dev, g->state_name, 1, &d) > 0 &&
-                    strncmp(d.filename, g->state_name, 11) == 0 &&
-                    d.data_size <= _st_pack_max &&
-                    bup_read(_bup_dev, g->state_name, _st_pack) == BUP_OK)
-                        len = state_unpack(_st_pack, d.data_size, _st_raw,
+                bup_device_t dev;
+                uint32_t size, len = 0;
+                if (_bup_where(g->state_name, &dev, &size) && size <= _st_pack_max &&
+                    bup_read(dev, g->state_name, _st_pack) == BUP_OK)
+                        len = state_unpack(_st_pack, size, _st_raw,
                                            g->fds ? NES_STATE_MAX_FDS : NES_STATE_MAX);
                 if (len == 0) {
                         _msg("no saved state");
@@ -3178,6 +3326,7 @@ main(void)
         save_work(SAVE_WORK);
         _bup_start();
         _settings_load();
+        _bup_move();
 #ifdef AUTO_WIDE
         _settings.wide = 1;
 #endif
