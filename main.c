@@ -69,6 +69,7 @@
 #define ROM_MAX         0xC0000
 #define CART_RAM_CACHED   0x02400000UL
 #define CART_RAM_UNCACHED 0x22400000UL
+#define CART_RAM_MAX_MB   12u
 /* A Sega 1 MB (ID 0x5A) cart is two 512 KB banks that are not next to each
  * other: this is the second one, used for the pre-decoded CHR. */
 #define CART_RAM2_CACHED  0x02600000UL
@@ -76,7 +77,7 @@
 #define CART_ID_ADDR      0x24FFFFFFUL
 #define SCU_ABUS_SET0     (*(volatile uint32_t *)0x25FE00B0UL)
 #define SCU_ABUS_REF      (*(volatile uint32_t *)0x25FE00B8UL)
-static uint32_t _cart_ram_mb;      /* total detected MB (0, 1, 4, 8, 16) */
+static uint32_t _cart_ram_mb;      /* total detected MB (0, 1, 4, 8, 12) */
 static uint32_t _cart_ram_contig;  /* contiguous bytes from 0x02400000 */
 static uint32_t _cart_ram2;        /* bytes in the second bank (split 1 MB) */
 static uint8_t  _cart_ram_id;
@@ -165,7 +166,9 @@ _cart_ram_init(void)
         base[0] = saved0;
 }
 
-/* The rest of the cartridge RAM window, 4 to 16 MB. Called once the disc is
+/* The rest of the cartridge RAM window, 4 to 12 MB (0x02400000-0x02FFFFFF).
+ * Not further: from 0x03000000 on a SAROO shows 0x02000000 again, the 4 MB
+ * that its own firmware works in. Called once the disc is
  * idle (after the ROM file is read and checked), so a test write here cannot
  * disturb a flash cart while it reads. Each bank is checked at two offsets,
  * which a device register space or open bus does not pass. Everything the
@@ -175,14 +178,14 @@ _cart_ram_probe_high(void)
 {
         uint32_t mb;
 
-        if (_cart_ram_contig < (4u << 20) || _cart_ram_mb >= 16u)
+        if (_cart_ram_contig < (4u << 20) || _cart_ram_mb >= CART_RAM_MAX_MB)
                 return;
-        for (mb = _cart_ram_mb; mb < 16u; mb++) {
+        for (mb = _cart_ram_mb; mb < CART_RAM_MAX_MB; mb++) {
                 volatile uint32_t *const p = (volatile uint32_t *)(CART_RAM_UNCACHED + (mb << 20));
                 volatile uint32_t *const q = (volatile uint32_t *)((uintptr_t)p + 0x4000UL);
                 const uint32_t s0 = p[0], s1 = q[0];
                 const uint32_t pat = 0xA5005A00u ^ (mb * 0x01010101u);
-                uint32_t low[16], k;
+                uint32_t low[CART_RAM_MAX_MB], k;
                 int ok;
                 /* A cart that decodes fewer address lines repeats its RAM
                  * up here: the write would land in a lower bank (holding the
