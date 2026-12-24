@@ -153,7 +153,7 @@ static void map_chr4(nes_t *n, int half, uint32_t bank)
     int s;
     if (n->chr_size) {
         for (s = 0; s < 4; s++) {
-            uint32_t page = (bank * 4 + (uint32_t)s + n->chr_outer) & n->chr1k_mask;
+            uint32_t page = nes_chr_page(n, bank * 4 + (uint32_t)s + n->chr_outer);
             if (n->ppu.chr_key[half * 4 + s] == (int32_t)page && n->ppu.dpage[half * 4 + s])
                 continue;                    /* already mapped */
             ppu_map_chr(&n->ppu, half * 4 + s, (uint8_t *)n->chr + page * 0x400u, (int32_t)page);
@@ -318,7 +318,7 @@ static __attribute__((noinline)) void prg_switch(nes_t *n, int slot, uint32_t ba
 static void map_chr1(nes_t *n, int slot, uint32_t bank)
 {
     if (n->chr_size) {
-        const uint32_t page = (bank + n->chr_outer) & n->chr1k_mask;
+        const uint32_t page = nes_chr_page(n, bank + n->chr_outer);
         if (n->ppu.chr_key[slot] == (int32_t)page && n->ppu.dpage[slot])
             return;
         ppu_map_chr(&n->ppu, slot, (uint8_t *)n->chr + page * 0x400u, (int32_t)page);
@@ -1211,7 +1211,7 @@ static void mmc5_chr(nes_t *n)
     if (tall && n->chr_size) {               /* (CHR RAM boards: one table) */
         mmc5_pages(n, n->m5.chr_a, pg);
         for (k = 0; k < 8; k++) {
-            const uint32_t page = pg[k] & n->chr1k_mask;
+            const uint32_t page = nes_chr_page(n, pg[k]);
             if (n->ppu.spr_sep && n->ppu.spr_key[k] == (int32_t)page)
                 continue;
             ppu_map_spr(&n->ppu, (int)k, (uint8_t *)n->chr + page * 0x400u, (int32_t)page);
@@ -1476,7 +1476,7 @@ static void mmc2_set(nes_t *n)
     for (h = 0; h < 2; h++)
         for (b = 0; b < 2; b++)
             for (i = 0; i < 4; i++) {
-                const uint32_t page = (n->mx.r[h * 2 + b] * 4u + i) & n->chr1k_mask;
+                const uint32_t page = nes_chr_page(n, n->mx.r[h * 2 + b] * 4u + i);
                 f->m2[c][h][b][i] = ppu_page(&n->ppu, (uint8_t *)n->chr + page * 0x400u, (int32_t)page);
             }
     n->m2set = (uint8_t)c;
@@ -1503,7 +1503,7 @@ static void mmc2_set_reg(nes_t *n, uint32_t reg)
     h = reg >> 1;
     b = reg & 1u;
     for (i = 0; i < 4; i++) {
-        const uint32_t page = (n->mx.r[reg] * 4u + i) & n->chr1k_mask;
+        const uint32_t page = nes_chr_page(n, n->mx.r[reg] * 4u + i);
         f->m2[c][h][b][i] = ppu_page(&n->ppu, (uint8_t *)n->chr + page * 0x400u, (int32_t)page);
     }
     n->m2set = (uint8_t)c;
@@ -2919,7 +2919,9 @@ int nes_load(nes_t *n, const uint8_t *rom, uint32_t size, ppu_page_t *pool, int3
     n->prg16_mask = prg_size / 0x4000u - 1;      /* sizes are powers of two */
     n->prg8_mask = prg_size / 0x2000u - 1;
     n->mapper_irq_at = 0x40000000u;
-    n->chr1k_mask = chr_size ? chr_size / 0x400u - 1 : 7;
+    n->chr1k_mask = 7;                       /* (CHR may be another size: nes_chr_page) */
+    while (n->chr1k_mask + 1u < chr_size / 0x400u)
+        n->chr1k_mask = n->chr1k_mask * 2u + 1u;
     n->ppu.chr_writable = chr_size == 0 || mapper == 74 || mapper == 119;   /* (pages of CHR ROM never are) */
     mapper_init(n);
 #ifdef __sh__
@@ -4662,7 +4664,7 @@ static __attribute__((noinline)) void jy_mirroring(nes_t *n)
         const uint8_t r = n->x2.jy_nt[k];
         want[k] = -1;
         if (romnt && ((d0 & 0x40) || ((r ^ d2) & 0x80)))
-            want[k] = (int32_t)((r | ((uint32_t)n->x2.jy_nt[k + 4] << 8)) & n->chr1k_mask);
+            want[k] = (int32_t)nes_chr_page(n, r | ((uint32_t)n->x2.jy_nt[k + 4] << 8));
         pg[k] = ext ? (r & 1) : mm[d1 & 3][k];
     }
     nt_select(n, want, pg);

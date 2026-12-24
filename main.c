@@ -2086,25 +2086,44 @@ _show_status(const char *title, const char *line)
         _canvas_show();
 }
 
-/* Up/down with auto-repeat; returns -1, 0 or +1. */
+/* Two opposite buttons with auto-repeat; returns -1 (neg), 0 or +1 (pos). */
 static int
-_menu_move(uint16_t now, uint16_t before, uint32_t *held)
+_menu_dir(uint16_t now, uint16_t before, uint32_t *held, uint16_t neg, uint16_t pos)
 {
-        const uint16_t ud = PERIPHERAL_DIGITAL_UP | PERIPHERAL_DIGITAL_DOWN;
+        const uint16_t both = neg | pos;
         int dir = 0;
 
-        if (now & PERIPHERAL_DIGITAL_UP)   dir = -1;
-        if (now & PERIPHERAL_DIGITAL_DOWN) dir = 1;
+        if (now & neg) dir = -1;
+        if (now & pos) dir = 1;
         if (!dir) {
                 *held = 0;
                 return 0;
         }
-        if ((before & ud) != (now & ud)) {
+        if ((before & both) != (now & both)) {
                 *held = 0;
                 return dir;
         }
         (*held)++;
         return (*held >= 18 && (*held - 18) % 5 == 0) ? dir : 0;
+}
+
+/* Up/down: one line. */
+static int
+_menu_move(uint16_t now, uint16_t before, uint32_t *held)
+{
+        return _menu_dir(now, before, held, PERIPHERAL_DIGITAL_UP, PERIPHERAL_DIGITAL_DOWN);
+}
+
+/* L/R: the cursor a screenful up or down. Stops at the first and last line
+ * (up/down go round). */
+static int32_t
+_menu_page(uint16_t now, uint16_t before, uint32_t *held, int32_t cursor, int32_t count)
+{
+        cursor += UI_LIST_ROWS *
+            _menu_dir(now, before, held, PERIPHERAL_DIGITAL_L, PERIPHERAL_DIGITAL_R);
+        if (cursor >= count)
+                cursor = count - 1;
+        return cursor < 0 ? 0 : cursor;
 }
 
 static void
@@ -2315,7 +2334,7 @@ _saves_screen(void)
         char (*const other)[36] = l->other;
         ui_saves_t s;
         uint16_t before = 0xFFFF;
-        uint32_t held = 0;
+        uint32_t held = 0, page_held = 0;
         bool redraw = true, reread = true;
 
 #ifdef AUTOTEST
@@ -2328,6 +2347,7 @@ _saves_screen(void)
         while (true) {
                 uint16_t now, press;
                 int mv;
+                int32_t page;
 
                 if (reread) {           /* (with many saves that takes a while) */
                         int32_t n = _bup_list(), i, g;
@@ -2371,6 +2391,8 @@ _saves_screen(void)
                 if (before == 0xFFFF)
                         press = 0;              /* ignore buttons still held */
                 mv = _menu_move(now, before == 0xFFFF ? now : before, &held);
+                page = _menu_page(now, before == 0xFFFF ? now : before, &page_held,
+                                  s.cursor, s.count);
                 before = now;
 
                 if (s.confirm) {
@@ -2391,7 +2413,10 @@ _saves_screen(void)
                         }
                         continue;
                 }
-                if (mv && s.count) {
+                if (page != s.cursor) {
+                        s.cursor = page;
+                        redraw = true;
+                } else if (mv && s.count) {
                         s.cursor = (s.cursor + mv + s.count) % s.count;
                         redraw = true;
                 }
@@ -2411,7 +2436,7 @@ _menu(const char *message)
         static int32_t cursor;
         ui_menu_t m;
         uint16_t before = 0xFFFF;
-        uint32_t held = 0;
+        uint32_t held = 0, page_held = 0;
         bool redraw = true;
 #ifdef AUTOTEST
         static int runs;
@@ -2421,6 +2446,7 @@ _menu(const char *message)
         while (true) {
                 uint16_t now, press;
                 int mv;
+                int32_t page;
 
                 if (redraw) {
                         m.names = _game_names;
@@ -2442,9 +2468,15 @@ _menu(const char *message)
                 if (before == 0xFFFF)
                         press = 0;
                 mv = _menu_move(now, before == 0xFFFF ? now : before, &held);
+                page = _menu_page(now, before == 0xFFFF ? now : before, &page_held,
+                                  cursor, _game_count);
                 before = now;
 
-                if (mv && _game_count) {
+                if (page != cursor) {
+                        cursor = page;
+                        message = NULL;
+                        redraw = true;
+                } else if (mv && _game_count) {
                         cursor = (cursor + mv + _game_count) % _game_count;
                         message = NULL;
                         redraw = true;

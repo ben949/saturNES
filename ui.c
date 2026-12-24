@@ -12,9 +12,10 @@
 #define LEFT     2
 #define TOP      2
 #define LIST     4
-#define ROWS     19
+#define ROWS     UI_LIST_ROWS
 #define HINT_ROW 24
 #define MSG_ROW  25
+#define PAGE_ROW 26
 #define KEY_ROW  27
 
 void ui_text(ui_target_t *t, int col, int row, const char *s)
@@ -89,6 +90,8 @@ void ui_draw_menu(ui_target_t *t, const ui_menu_t *m)
         ui_text(t, LEFT, HINT_ROW, m->hint);
     if (m->message)
         ui_text(t, LEFT, MSG_ROW, m->message);
+    if (m->count > ROWS)
+        ui_text(t, LEFT, PAGE_ROW, "l/r page");
     ui_text(t, LEFT, KEY_ROW, m->count ? "a play   c saves   x settings" : "c saves   x settings");
 }
 
@@ -137,6 +140,8 @@ void ui_draw_saves(ui_target_t *t, const ui_saves_t *s)
         ui_text(t, LEFT, MSG_ROW, q);
         ui_text(t, LEFT, KEY_ROW, "a yes   b no");
     } else {
+        if (s->count > ROWS)
+            ui_text(t, LEFT, PAGE_ROW, "l/r page");
         ui_text(t, LEFT, KEY_ROW, s->count ? "a delete   b back" : "b back");
     }
 }

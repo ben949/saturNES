@@ -26,7 +26,7 @@ DISCLAIMER: This emulator has not been thorougly tested even on hardware, and em
 | L + R | Statistics on / off |
 | A + B + C + Start | Save, and back to the game list |
 
-In the game list, C opens the saves and X, Y or Z opens the settings.
+In the game list, L and R move a page up or down, C opens the saves and X, Y or Z opens the settings. L and R also work in the list of saves.
 
 ## Saving: leave the game before you switch off!
 

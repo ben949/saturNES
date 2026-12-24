@@ -18,6 +18,7 @@ Usage: mkpack.py out.pak [--name "file.nes=display name"] rom.nes ...
 import glob, hashlib, os, re, struct, sys, zlib
 
 SECTOR = 2048
+MAX_GAMES = 200        # the game list's size: the same as MAX_GAMES in main.c
 REGIONS = r"(usa|europe|japan|world|u|e|j|jue|ue|prg\d|rev ?\w+|v\d+(\.\d+)?|!)"
 
 def legacy_name(path):
@@ -98,6 +99,11 @@ def main(argv):
             continue
         # (its own save files: "Super Mario Bros. 2" is a cartridge too)
         games.append((names.get(p.rsplit("/", 1)[-1]) or tidy(p), data, legacy_name(p)[:43] + " fds", 1))
+    if len(games) > MAX_GAMES:
+        fds = sum(g[3] for g in games)
+        sys.exit("error: too many games: %d (%d cartridge, %d disk), but the game list holds %d.\n"
+                 "Take at least %d out of roms/ and run make again."
+                 % (len(games), len(games) - fds, fds, MAX_GAMES, len(games) - MAX_GAMES))
     games.sort(key=lambda g: g[0])
     header = 16 + 112 * len(games)
     off = (header + SECTOR - 1) // SECTOR * SECTOR

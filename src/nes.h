@@ -221,6 +221,17 @@ struct nes {
     } x2;
 };
 
+/* The 1 KB CHR ROM page a bank number selects. chr1k_mask covers the page
+ * count rounded up to a power of two; in a ROM of another size (120 KB in some
+ * hacks) the pages past its end are the first ones again. Only for
+ * boards with CHR ROM (chr_size not 0). */
+static inline uint32_t nes_chr_page(const nes_t *n, uint32_t page)
+{
+    const uint32_t pages = n->chr_size / 0x400u;
+    page &= n->chr1k_mask;
+    return page < pages ? page : page - pages;
+}
+
 /* Returns 0 on success, or a negative error (bad header, unsupported mapper).
  * pool: decoded pattern pages for the PPU (32+ recommended, 64 for games that
  * switch graphics banks often). */

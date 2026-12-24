@@ -14,7 +14,8 @@ page): low and high levels for the four luma rows, black 0.312 V, white
 the carrier cycle belonging to the emphasised colour's complement.
 
 No gamma correction: the Saturn's picture goes through the same TV as a
-NES would, so the decoded values are what the TV should be fed.
+NES would, so the decoded values are what the TV should be fed. The hue and
+saturation are then set to look like the usual emulator palettes (see below).
 
 Writes src/nes_palette.h.
 """
@@ -25,7 +26,11 @@ HI = [0.616, 0.840, 1.100, 1.100]
 BLACK, WHITE = 0.312, 1.100
 ATT = 0.746
 BURST = 8          # the colour burst has the phase of colour 8
-HUE_TWEAK = 0.0    # degrees; 0 = as the signal says
+# The TV's "tint" and "colour" knobs. As the signal says (0 and 1), yellows lean
+# green and strong colours clip. These values are the closest fit to the palettes
+# people know from other emulators (Mesen's, FirebrandX's and FCEUmm's).
+HUE_TWEAK = 7.0    # degrees; more = yellows less green, blues less purple
+SATURATION = 0.67  # 1 = as the signal says; less = softer
 
 def in_phase(color, p):
     return (color + p) % 12 < 6
@@ -58,7 +63,7 @@ def decode(s):
         a = 2 * math.pi * (p + 0.5 - (BURST_CENTRE)) / 12 + math.radians(HUE_TWEAK)
         u += s[p] * -math.cos(a)   # burst sits on -U
         v += s[p] * math.sin(a)
-    u, v = u * 2 / 12, v * 2 / 12
+    u, v = u * SATURATION * 2 / 12, v * SATURATION * 2 / 12
     r = y + 1.13983 * v
     g = y - 0.39465 * u - 0.58060 * v
     b = y + 2.03211 * u

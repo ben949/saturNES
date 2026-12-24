@@ -71,12 +71,12 @@ static void bd_nt(nes_t *n)
             const uint8_t v = n->mx.r[11 + k];
             pg[k] = v & 1;
             if (v < 0xE0 && n->chr_size)
-                want[k] = (int32_t)(v & n->chr1k_mask);
+                want[k] = (int32_t)nes_chr_page(n, v);
         } else {
             static const uint8_t mm[4] = { 0xA, 0xC, 0x0, 0xF };   /* V, H, A, B: page of each */
             pg[k] = (mm[n->mx.mode & 3] >> k) & 1;
             if ((n->mx.mode & 0x10) && n->chr_size)
-                want[k] = (int32_t)((n->mx.r[4 + pg[k]] | 0x80u) & n->chr1k_mask);
+                want[k] = (int32_t)nes_chr_page(n, n->mx.r[4 + pg[k]] | 0x80u);
         }
     }
     ppu_sync(n);
@@ -213,7 +213,7 @@ static __attribute__((noinline)) void bd3_apply(nes_t *n, int what)
             c = (uint32_t)k;
         else
             c = (c & cm) | cb;
-        if (n->ppu.chr_key[k] != (int32_t)(c & n->chr1k_mask))
+        if (n->ppu.chr_key[k] != (int32_t)nes_chr_page(n, c))
             ppu_sync(n);
         map_chr1(n, k, c);
     }

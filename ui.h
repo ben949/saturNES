@@ -5,6 +5,7 @@
 
 #define UI_COLS 40
 #define UI_ROWS 30
+#define UI_LIST_ROWS 19            /* games or saves on the screen at once */
 
 typedef struct {
     uint8_t grid[UI_ROWS][UI_COLS];   /* characters; ' ' = empty */
