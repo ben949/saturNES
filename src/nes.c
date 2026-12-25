@@ -2605,6 +2605,23 @@ static __attribute__((noinline)) void mask_late(nes_t *n, uint8_t v)
         n->eol_done = 1;
 }
 
+/* Rendering turned off in the first part of a visible line (before dot 132): the line is
+ * recorded again as one with rendering off, the backdrop's colour. (SMB3 turns it off for
+ * the line above its status bar, at dot 337-345 of the line before: in some frames the
+ * line had begun already and was drawn with tiles, so it flickered.) */
+static __attribute__((noinline)) void off_early(nes_t *n, uint8_t v)
+{
+    ppu_t *const p = &n->ppu;
+    const uint32_t line = n->next_boundary - 1u;
+    const uint8_t was = p->mask;
+    if (!ppu_rendering(p) || !p->snap)
+        return;
+    p->mask = v;                             /* (the write itself comes after this) */
+    ppu_rerecord_line(p, (int)line, p->v);
+    p->snap->line[line].x = ppu_off_colour(p);
+    p->mask = was;
+}
+
 /* A $2006 write that sets v in the first part of a visible line (before dot
  * 132): the PPU fetches most of the line's tiles from the new address,
  * so the line is recorded again with it (the emulator records a line at its
@@ -2735,9 +2752,13 @@ static __attribute__((noinline)) void bus_write_low(nes_t *n, uint16_t a, uint8_
             if (nb - 1u < 240u && (r == 0 || r >= 5) &&
                 (uint32_t)(n->cpu.cycles - bcycle(n, nb - 1)) >= (r == 6 && n->ppu.w ? 76u : 90u))
                 eol_early(n);                /* $2000, $2005-$2007 after dot 270 (v set: see eol_early) */
-            else if (r == 1 && nb - 1u < 240u &&
-                     (uint32_t)(n->cpu.cycles - bcycle(n, nb - 1)) >= 80u)
-                mask_late(n, v);             /* rendering switched after dot 256? */
+            else if (r == 1 && nb - 1u < 240u) {
+                const uint32_t c = (uint32_t)(n->cpu.cycles - bcycle(n, nb - 1));
+                if (c >= 80u)
+                    mask_late(n, v);         /* rendering switched after dot 256? */
+                else if (c < 44u && !(v & 0x18))
+                    off_early(n, v);
+            }
         }
         if (n->m3irq && (a & 7) == 1) {
             mmc3_catch_up(n);                /* clocks only while rendering */
