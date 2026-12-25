@@ -49,8 +49,8 @@ static int len(const char *s)
     return n;
 }
 
-/* "> name" or "  name", cut to fit */
-static void item(ui_target_t *t, int row, const char *name, int sel, const char *tail, int max)
+/* "> name" or "  name", cut to fit; a folder has a / behind its name */
+static void item(ui_target_t *t, int row, const char *name, int sel, int folder, int max)
 {
     char line[COLS + 1];
     int n = 0, i;
@@ -58,10 +58,10 @@ static void item(ui_target_t *t, int row, const char *name, int sel, const char 
     line[n++] = ' ';
     for (i = 0; name[i] && i < max; i++)
         line[n++] = name[i];
-    if (tail) {
-        line[n++] = ' ';
-        for (i = 0; tail[i] && n < COLS - LEFT; i++)
-            line[n++] = tail[i];
+    if (folder) {
+        if (i == max)
+            n--;
+        line[n++] = '/';
     }
     line[n] = 0;
     ui_text(t, LEFT, row, line);
@@ -77,22 +77,42 @@ static int first_row(int cursor, int count)
 
 void ui_draw_menu(ui_target_t *t, const ui_menu_t *m)
 {
-    int top = first_row(m->cursor, m->count), i;
+    int top = m->cursor / ROWS * ROWS, i;    /* whole pages: nothing scrolls */
 
+    if (m->folder)
+        ui_text(t, LEFT, TOP, m->folder);
     if (m->count == 0)
         ui_text(t, LEFT, LIST, "no games on this disc");
     for (i = 0; i < ROWS && top + i < m->count; i++) {
         const int k = top + i;
-        item(t, LIST + i, m->names[k], k == m->cursor,
-             0, COLS - LEFT - 2);           /* names may run to the edge */
+        int folder;
+        const char *const name = m->item(k, &folder);
+        item(t, LIST + i, name, k == m->cursor,
+             folder, COLS - LEFT - 2);      /* names may run to the edge */
     }
     if (m->hint)
         ui_text(t, LEFT, HINT_ROW, m->hint);
     if (m->message)
         ui_text(t, LEFT, MSG_ROW, m->message);
-    if (m->count > ROWS)
+    if (m->count > ROWS) {
+        char num[12];
+        int col = LEFT + 9;
         ui_text(t, LEFT, PAGE_ROW, "l/r page");
-    ui_text(t, LEFT, KEY_ROW, m->count ? "a play   c saves   x settings" : "c saves   x settings");
+        ui_format_uint(num, (uint32_t)(top / ROWS + 1));
+        ui_text(t, col, PAGE_ROW, num);
+        col += len(num);
+        ui_text(t, col, PAGE_ROW, "/");
+        ui_format_uint(num, (uint32_t)((m->count + ROWS - 1) / ROWS));
+        ui_text(t, col + 1, PAGE_ROW, num);
+    }
+    if (m->count) {
+        ui_text(t, LEFT, KEY_ROW, m->kind == 2 ? "a open" : "a play");
+        if (m->folder)
+            ui_text(t, LEFT + 8, KEY_ROW, "b back");
+        ui_text(t, LEFT + (m->folder ? 16 : 9), KEY_ROW, m->folder ? "c saves  x settings" : "c saves   x settings");
+    } else {
+        ui_text(t, LEFT, KEY_ROW, "c saves   x settings");
+    }
 }
 
 void ui_draw_saves(ui_target_t *t, const ui_saves_t *s)

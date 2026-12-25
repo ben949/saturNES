@@ -1,24 +1,39 @@
 #!/usr/bin/env python3
-"""Build GAMES.PAK: every .nes file given, named by its file name, and the
-Famicom Disk System's disks and BIOS, found here by itself (the Makefile
-passes roms/*.nes only): roms/*.fds, and bios/disksys.rom (the BIOS
-dump, 8 KB: without it the disks are left out).
+"""Build GAMES.PAK: every game in roms/ and in the folders in it, as deep as
+they go. The console's game list shows the same folders. Cartridge games are
+.nes files, Famicom Disk System disks .fds files (these need the BIOS dump,
+8 KB, at bios/disksys.rom: without it they are left out). There is no limit to
+the number of games or folders, only the room on the disc.
 
-Layout (big-endian):
-  0   "NESPAK2\\0"
-  8   u32 count
+Layout (big-endian, everything on a 2048-byte sector boundary):
+  sector 0: "NESPAK3\\0"
+  8   u32 number of entries (games and folders)
   12  u32 offset of the FDS BIOS (8 KB; 0: none)
-  16  count x 112-byte entries: name[48] (NUL-terminated), u32 offset,
-      u32 size, u32 crc32, u32 kind (0 cartridge, 1 FDS disk), save_key[48]
-      (the name save files are named after; older versions' display name)
-  ROM data, each starting on a 2048-byte sector boundary.
+  16  u32 number of entries in roms/ itself: these come first
+  20  u32 offset of the save names
+  24  u32 number of save names
+  sector 1 on: the entries, 128 bytes each. Those of one folder are together,
+  folders first, each kind by name:
+      name[48] (NUL-terminated), u32 offset, u32 size, u32 crc32, u32 kind,
+      save_key[48], u32 parent, 12 bytes unused
+    kind 0 cartridge, 1 FDS disk, 2 folder
+    a folder: offset = its first entry, size = how many it has, crc32 0
+    save_key: the name save files are named after (older versions' display name)
+    parent: the entry of the folder it is in (0xFFFFFFFF: roms/ itself)
+  the save names, 64 bytes each: the save file's name without "NES" (12 bytes),
+      u32 unused, the game's name (48 bytes). For the list of saves.
+  ROM data, each file from a sector's start.
 
-Usage: mkpack.py out.pak [--name "file.nes=display name"] rom.nes ...
+Usage: mkpack.py out.pak [--name "file.nes=display name"] [rom.nes ...]
+The files given are only needed when they are outside roms/.
 """
-import glob, hashlib, os, re, struct, sys, zlib
+import hashlib, os, re, struct, sys, zlib
 
 SECTOR = 2048
-MAX_GAMES = 200        # the game list's size: the same as MAX_GAMES in main.c
+ENTRY = 128
+ROOT_FOLDER = 0xFFFFFFFF
+CARTRIDGE, DISK, FOLDER = 0, 1, 2
+DISC_MAX = 700 << 20    # an 80-minute CD: more may not work everywhere
 REGIONS = r"(usa|europe|japan|world|u|e|j|jue|ue|prg\d|rev ?\w+|v\d+(\.\d+)?|!)"
 
 def legacy_name(path):
@@ -49,7 +64,24 @@ def tidy(path):
         name = name[:-4]
     return name[:47]
 
+
+def raw(s):
+    return s.encode("utf-8", "surrogateescape")[:47]
+
+
+def save_name(key):
+    """save_file_name() in save.c, without the "NES" in front."""
+    h = 0
+    for c in key:
+        h = (h * 31 + c) & 0xFFFFFFFF
+    if key[:4] == b"the ":
+        key = key[4:]
+    letters = [c for c in key.upper() if 48 <= c <= 57 or 65 <= c <= 90]
+    return bytes(letters[:6]) + b"%02X" % (h & 0xFF)
+
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROMS = os.path.join(ROOT, "roms")
 FDS_SIDE = 65500
 
 def fds_disk(data):
@@ -60,9 +92,32 @@ def fds_disk(data):
         return 0
     return len(body) // FDS_SIDE
 
+
+class Folder:
+    def __init__(self, name, path):
+        self.name, self.path = name, path
+        self.folders, self.games = [], []
+        self.first = self.index = 0
+
+    def count(self):
+        return len(self.folders) + len(self.games)
+
+
+class Game:
+    def __init__(self, path, name, key, kind, data):
+        self.path, self.name, self.key, self.kind = path, raw(name), raw(key), kind
+        self.size, self.crc = len(data), zlib.crc32(data) & 0xFFFFFFFF
+        self.digest = hashlib.sha1(data).digest()
+        self.offset = 0
+
+
+def by_name(x):
+    return (x.name.lower(), x.name)
+
+
 def main(argv):
     out, rest, names = argv[0], argv[1:], {}
-    roms = []
+    extra = []
     i = 0
     while i < len(rest):
         if rest[i] == "--name":
@@ -70,62 +125,163 @@ def main(argv):
             names[k] = v
             i += 2
             continue
-        roms.append(rest[i])
+        # (what is in roms/ is found below; "roms/*.nes" itself comes when only
+        # its folders have games)
+        if os.path.isfile(rest[i]) and \
+           not os.path.realpath(rest[i]).startswith(os.path.realpath(ROMS) + os.sep):
+            extra.append(rest[i])
         i += 1
-    games = []
-    for p in roms:
-        data = open(p, "rb").read()
-        if data[:4] != b"NES\x1a":
-            print("skipping (not an iNES file):", p)
-            continue
-        games.append((names.get(p.rsplit("/", 1)[-1]) or tidy(p), data, legacy_name(p), 0))
-    # the Famicom Disk System: the BIOS, then the disks (none without it)
+
     bios = None
     bios_path = os.path.join(ROOT, "bios", "disksys.rom")
-    disks = sorted(glob.glob(os.path.join(ROOT, "roms", "*.fds")))
     if os.path.isfile(bios_path):
         bios = open(bios_path, "rb").read()
         if len(bios) != 0x2000:
             print("skipping the FDS BIOS (not 8 KB):", bios_path)
             bios = None
-    if disks and bios is None:
-        print("FDS disks left out: no BIOS at bios/disksys.rom")
-        disks = []
-    for p in disks:
-        data = open(p, "rb").read()
-        sides = fds_disk(data)
-        if not sides:
-            print("skipping (not an FDS disk image):", p)
-            continue
-        # (its own save files: "Super Mario Bros. 2" is a cartridge too)
-        games.append((names.get(p.rsplit("/", 1)[-1]) or tidy(p), data, legacy_name(p)[:43] + " fds", 1))
-    if len(games) > MAX_GAMES:
-        fds = sum(g[3] for g in games)
-        sys.exit("error: too many games: %d (%d cartridge, %d disk), but the game list holds %d.\n"
-                 "Take at least %d out of roms/ and run make again."
-                 % (len(games), len(games) - fds, fds, MAX_GAMES, len(games) - MAX_GAMES))
-    games.sort(key=lambda g: g[0])
-    header = 16 + 112 * len(games)
-    off = (header + SECTOR - 1) // SECTOR * SECTOR
-    entries, blobs = b"", b""
-    for name, data, key, kind in games:
-        entries += struct.pack(">48sIIII48s", name.encode()[:47], off, len(data),
-                               zlib.crc32(data) & 0xFFFFFFFF, kind, key.encode()[:47])
-        pad = (len(data) + SECTOR - 1) // SECTOR * SECTOR - len(data)
-        blobs += data + b"\0" * pad
-        off += len(data) + pad
+    left_out = [0]
+
+    def add_game(folder, path):
+        with open(path, "rb") as f:
+            data = f.read()
+        base = path.rsplit("/", 1)[-1]
+        name, key = names.get(base) or tidy(path), legacy_name(path)
+        if path.lower().endswith(".fds"):
+            if bios is None:
+                left_out[0] += 1
+                return
+            if not fds_disk(data):
+                print("skipping (not an FDS disk image):", path)
+                return
+            # (its own save files: "Super Mario Bros. 2" is a cartridge too)
+            folder.games.append(Game(path, name, key[:43] + " fds", DISK, data))
+        elif data[:4] != b"NES\x1a":
+            print("skipping (not an iNES file):", path)
+        else:
+            folder.games.append(Game(path, name, key, CARTRIDGE, data))
+
+    def scan(folder, above):
+        """Everything in folder.path; above: the folders it is in (a link back
+        to one of them would never end)."""
+        here = above + [os.path.realpath(folder.path)]
+        for e in sorted(os.listdir(folder.path)):
+            path = folder.path + "/" + e
+            if e.startswith("."):
+                continue
+            if os.path.isdir(path):
+                if os.path.realpath(path) in here:
+                    print("skipping (a link to a folder it is in):", path)
+                    continue
+                sub = Folder(raw(e), path)
+                scan(sub, here)
+                if sub.count():
+                    folder.folders.append(sub)
+                else:
+                    print("skipping (no games in this folder):", path)
+            elif e.lower().endswith((".nes", ".fds")) and os.path.isfile(path):
+                add_game(folder, path)
+        folder.folders.sort(key=by_name)
+        folder.games.sort(key=by_name)
+
+    root = Folder(b"", ROMS)
+    for p in extra:
+        add_game(root, p)
+    if os.path.isdir(ROMS):
+        scan(root, [])
+    if left_out[0]:
+        print("%d FDS disk(s) left out: no BIOS at bios/disksys.rom" % left_out[0])
+
+    # the folders one after the other: the entries of each are together
+    order, total = [root], 0
+    for f in order:
+        f.first = total
+        for k, sub in enumerate(f.folders):
+            sub.index = total + k
+        total += f.count()
+        order += f.folders
+    games = [g for f in order for g in f.games]
+
+    # the save names: one line for each, though a game may be in two folders
+    saves, clash = {}, []
+    for g in games:
+        s = save_name(g.key)
+        if s not in saves:
+            saves[s] = g
+        elif (saves[s].key, saves[s].crc) != (g.key, g.crc):
+            clash.append((saves[s], g))
+
+    def up(n):
+        return (n + SECTOR - 1) // SECTOR * SECTOR
+    saves_at = SECTOR + up(total * ENTRY)
+    off = saves_at + up(len(saves) * 64)
+    placed, stored = {}, []
+    for g in games:
+        # (the same file in two folders is stored once: one game, one state)
+        same = (g.digest, g.key, g.kind)
+        if same not in placed:
+            placed[same] = off
+            stored.append(g)
+            off += up(g.size)
+        g.offset = placed[same]
     bios_off = 0
-    if bios is not None and any(g[3] == 1 for g in games):
+    if any(g.kind == DISK for g in games):
         bios_off = off
-        blobs += bios + b"\0" * ((len(bios) + SECTOR - 1) // SECTOR * SECTOR - len(bios))
-        off += (len(bios) + SECTOR - 1) // SECTOR * SECTOR
-    head = b"NESPAK2\0" + struct.pack(">II", len(games), bios_off) + entries
-    head += b"\0" * ((len(head) + SECTOR - 1) // SECTOR * SECTOR - len(head))
-    open(out, "wb").write(head + blobs)
-    for name, data, key, kind in games:
-        print("  %-40s %7d bytes%s" % (name, len(data), "  (FDS)" if kind else ""))
+        off += up(len(bios))
+
+    with open(out, "wb") as f:
+        def fill():
+            f.write(b"\0" * (up(f.tell()) - f.tell()))
+        f.write(b"NESPAK3\0" + struct.pack(">IIIII", total, bios_off, root.count(),
+                                            saves_at, len(saves)))
+        fill()
+        for d in order:
+            parent = ROOT_FOLDER if d is root else d.index
+            for s in d.folders:
+                f.write(struct.pack(">48sIIII48sI12x", s.name, s.first, s.count(), 0,
+                                    FOLDER, b"", parent))
+            for g in d.games:
+                f.write(struct.pack(">48sIIII48sI12x", g.name, g.offset, g.size, g.crc,
+                                    g.kind, g.key, parent))
+        fill()
+        for s in sorted(saves):
+            f.write(struct.pack(">12s4x48s", s, saves[s].name))
+        fill()
+        for g in stored:
+            with open(g.path, "rb") as r:
+                data = r.read()
+            if len(data) != g.size:
+                sys.exit("error: this file changed while the pack was made: " + g.path)
+            f.write(data)
+            fill()
+        if bios_off:
+            f.write(bios)
+            fill()
+
+    def show(s):
+        return s.decode("utf-8", "replace")
+
+    def listing(d, depth):
+        for s in d.folders:
+            print("  " * depth + show(s.name) + "/")
+            listing(s, depth + 1)
+        for g in d.games:
+            print("  " * depth + "%-40s %7d bytes%s"
+                  % (show(g.name), g.size, "  (FDS)" if g.kind == DISK else ""))
+    listing(root, 1)
+    print("  %d games, %d folders, %.1f MB" % (len(games), len(order) - 1, off / 1048576.0))
     if bios_off:
         print("  FDS BIOS (MD5 %s)" % hashlib.md5(bios).hexdigest())
+    if clash:
+        print("warning: %d pair(s) of games have the same save file: playing one overwrites the\n"
+              "  saves and state of the other. To keep both, change one file's name (outside\n"
+              "  of brackets; its old saves then stay behind under the old name):" % len(clash))
+        for a, b in clash[:20]:
+            print("    %s\n      and %s" % (show(a.name), show(b.name)))
+        if len(clash) > 20:
+            print("    ... and %d more" % (len(clash) - 20))
+    if off > DISC_MAX:
+        print("warning: %.0f MB of games are more than a CD holds (700 MB): it may not work"
+              % (off / 1048576.0))
 
 if __name__ == "__main__":
     main(sys.argv[1:])

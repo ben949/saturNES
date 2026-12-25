@@ -65,6 +65,7 @@ void apu_init(apu_t *a)
     a->pulse[0].muted = a->pulse[1].muted = 1;
     a->tri.timer = 1;
     a->noise.timer = noise_period[0];
+    a->fc_cycle = 1;
     fc_schedule(a);
 }
 
@@ -139,11 +140,12 @@ static void half_frame(apu_t *a)
         a->noise.length--;
 }
 
-/* Recompute the next sequencer event after fc_cycle changes. */
+/* Recompute the next sequencer event after fc_cycle changes. fc_cycle is the hardware's count plus 1:
+ * the last step comes a cycle before the count is 0 again (a sequence is 29830 or 37282 cycles). */
 static void fc_schedule(apu_t *a)
 {
-    static const uint32_t ev4[4] = { 7457, 14913, 22371, 29829 };
-    static const uint32_t ev5[5] = { 7457, 14913, 22371, 29829, 37281 };
+    static const uint32_t ev4[4] = { 7458, 14914, 22372, 29830 };
+    static const uint32_t ev5[5] = { 7458, 14914, 22372, 29830, 37282 };
     const uint32_t *ev = a->fc_mode5 ? ev5 : ev4;
     int n = a->fc_mode5 ? 5 : 4, i;
     for (i = 0; i < n; i++)
@@ -161,15 +163,15 @@ static void fc_event(apu_t *a)
     if (a->fc_cycle != a->fc_next_at)
         return;
     switch (a->fc_cycle) {
-    case 7457:
-    case 22371:
+    case 7458:
+    case 22372:
         quarter_frame(a);
         break;
-    case 14913:
+    case 14914:
         quarter_frame(a);
         half_frame(a);
         break;
-    case 29829:
+    case 29830:
         if (!a->fc_mode5) {
             quarter_frame(a);
             half_frame(a);
@@ -178,7 +180,7 @@ static void fc_event(apu_t *a)
             a->fc_cycle = 0;
         }
         break;
-    case 37281:
+    case 37282:
         quarter_frame(a);
         half_frame(a);
         a->fc_cycle = 0;
@@ -289,7 +291,7 @@ void apu_write(apu_t *a, uint8_t reg, uint8_t v)
         a->fc_inhibit = (v >> 6) & 1;
         if (a->fc_inhibit)
             a->irq_frame = 0;
-        a->fc_cycle = 0;
+        a->fc_cycle = 1;
         fc_schedule(a);
         if (a->fc_mode5) {
             quarter_frame(a);
@@ -323,7 +325,7 @@ uint32_t apu_cycles_to_irq(const apu_t *a)
         return 0;
     if (a->fc_mode5 || a->fc_inhibit || a->irq_frame)
         return 0xFFFFFFFFu;
-    return 29829u - a->fc_cycle;
+    return 29830u - a->fc_cycle;
 }
 
 int apu_irq_possible(const apu_t *a)

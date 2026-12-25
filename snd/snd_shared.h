@@ -120,27 +120,31 @@
  * byte); the last one starts it. The sample travels with the log, so it
  * stays right however long the log waits to be played. */
 #define SND_PSEUDO_DMC  0x18            /* 0x18..0x1B */
+/* and the DAC level: its mean while the sample plays, and what it leaves behind (the
+ * DMC's level turns the triangle and noise down) */
+#define SND_PSEUDO_LVL  0x1C            /* 0x1C, 0x1D */
 
 
-/* The DMC's DAC level as a 16-bit sample value (the NES mixer's curve,
- * centred on level 64): the master's DMC decode and the slave's raw PCM */
+/* The DMC's DAC level as a 16-bit sample value (the NES mixer's curve with the
+ * triangle at its mean, centred on level 64; its scale: gen_tables.py's U): the
+ * master's DMC decode and the slave's raw PCM */
 static const short snd_dac_tab[128] = {
-        -12288, -12043, -11800, -11559, -11320, -11083, -10848, -10616,
-        -10385, -10156,  -9929,  -9704,  -9481,  -9260,  -9041,  -8823,
-         -8608,  -8394,  -8181,  -7971,  -7762,  -7555,  -7350,  -7146,
-         -6944,  -6743,  -6544,  -6347,  -6151,  -5957,  -5764,  -5573,
-         -5383,  -5195,  -5008,  -4822,  -4638,  -4456,  -4274,  -4095,
-         -3916,  -3739,  -3563,  -3388,  -3215,  -3043,  -2872,  -2703,
-         -2535,  -2368,  -2202,  -2037,  -1874,  -1711,  -1550,  -1390,
-         -1231,  -1074,   -917,   -762,   -607,   -454,   -301,   -150,
-             0,    149,    297,    444,    591,    736,    880,   1023,
-          1165,   1307,   1447,   1586,   1725,   1862,   1999,   2135,
-          2270,   2404,   2537,   2669,   2801,   2931,   3061,   3190,
-          3318,   3445,   3572,   3698,   3823,   3947,   4070,   4193,
-          4314,   4435,   4556,   4675,   4794,   4912,   5030,   5146,
-          5262,   5378,   5492,   5606,   5719,   5832,   5944,   6055,
-          6166,   6275,   6385,   6493,   6601,   6709,   6815,   6922,
-          7027,   7132,   7236,   7340,   7443,   7546,   7647,   7749,
+        -13153, -12896, -12640, -12386, -12135, -11885, -11638, -11392,
+        -11148, -10906, -10666, -10428, -10192,  -9958,  -9725,  -9494,
+         -9265,  -9038,  -8812,  -8588,  -8366,  -8145,  -7926,  -7709,
+         -7493,  -7279,  -7066,  -6855,  -6646,  -6438,  -6231,  -6026,
+         -5822,  -5620,  -5420,  -5220,  -5023,  -4826,  -4631,  -4437,
+         -4245,  -4054,  -3864,  -3676,  -3489,  -3303,  -3119,  -2935,
+         -2753,  -2573,  -2393,  -2215,  -2037,  -1861,  -1687,  -1513,
+         -1340,  -1169,   -999,   -829,   -661,   -494,   -329,   -164,
+             0,    163,    324,    485,    645,    803,    961,   1117,
+          1273,   1428,   1581,   1734,   1886,   2037,   2187,   2336,
+          2484,   2631,   2777,   2923,   3067,   3211,   3354,   3496,
+          3637,   3777,   3917,   4055,   4193,   4330,   4466,   4602,
+          4736,   4870,   5003,   5135,   5267,   5397,   5527,   5657,
+          5785,   5913,   6040,   6166,   6292,   6417,   6541,   6665,
+          6788,   6910,   7031,   7152,   7272,   7392,   7510,   7629,
+          7746,   7863,   7979,   8095,   8210,   8324,   8438,   8551,
 };
 
 /* Fill the wave tables; put(offset, value) writes one 16-bit word. */
@@ -150,21 +154,26 @@ static void snd_fill_waves(void (*put)(unsigned long, unsigned short))
         { 0, 1, 0, 0, 0, 0, 0, 0 }, { 0, 1, 1, 0, 0, 0, 0, 0 },
         { 0, 1, 1, 1, 1, 0, 0, 0 }, { 1, 0, 0, 1, 1, 1, 1, 1 },
     };
+    static const short tri[16] = { -5378, -4540, -3723, -2924, -2144, -1382, -637, 91,
+                                   803, 1500, 2181, 2848, 3501, 4140, 4765, 5378 };
     unsigned long i, j, d, s, k, at;
-    /* pulse: 8 steps, +-15 x 482 / 2 */
+    /* pulse: 8 steps (level: pulse_tl). As on the NES the output goes from 0 to the volume,
+     * so a note's start, end and envelope move its mean too (heard as a soft thump). The
+     * noise does the same downwards, which leaves room for both. */
     for (j = 0; j < SND_PULSE_SETS; j++)
         for (d = 0; d < 4; d++)
             for (i = 0; i < SND_PULSE_N; i++)
                 put(SND_PULSE + ((j * 4 + d) * SND_PULSE_N + i) * 2,
-                    (unsigned short)(duty[d][((i << j) & 255) >> 5] ? 3615 : -3615));
-    /* triangle: 32 steps (15..0..15), x 544, centred */
+                    (unsigned short)(duty[d][((i << j) & 255) >> 5] ? 7230 : 0));
+    /* triangle: 32 steps (15..0..15) on the mixer's curve. It starts in the middle (7, 6 .. 0, 0 .. 15,
+     * 15 .. 8): a note starts there after a silence (snd_logic.c), so it starts without a step. */
     for (j = 0; j < SND_TRI_SETS; j++)
         for (i = 0; i <= SND_WAVE_N; i++) {
             int v;
             k = ((i << j) & 255) >> 3;
+            k = (k + 8) & 31;
             v = (k < 16) ? (int)(15 - k) : (int)(k - 16);
-            put(SND_TRI + (j * SND_WAVE_N + i) * 2,
-                (unsigned short)(short)((v * 2 - 15) * 272));
+            put(SND_TRI + (j * SND_WAVE_N + i) * 2, (unsigned short)tri[v]);
         }
     /* noise: the 15-bit generator's output, long and short mode.
      * The 8x ZOH tables repeat each LFSR step 8 times so SCSP linear
@@ -174,8 +183,11 @@ static void snd_fill_waves(void (*put)(unsigned long, unsigned short))
         const unsigned long n8 = k ? SND_NOISE_S_N : 4095u;
         const unsigned long n64 = k ? SND_NOISE_S_N : 511u;
         const unsigned long tap = k ? 6 : 1;
-        for (s = 1, i = 0; i < n; i++) {
-            const unsigned short v = (unsigned short)((s & 1) ? -2370 : 2370);
+        /* The short mode's 93 steps depend on where the generator was: of the 352 cycles 320
+         * have 48 ones, and 0x2CC is one with their mean spectrum. (From 1, the power-on
+         * value, it is the only one with 16.) */
+        for (s = k ? 0x2CCu : 1u, i = 0; i < n; i++) {
+            const unsigned short v = (unsigned short)((s & 1) ? 0 : -7000);
             put((k ? SND_NOISE_S : SND_NOISE_L) + i * 2, v);
             if (i < n8) {
                 unsigned long r;
@@ -191,10 +203,11 @@ static void snd_fill_waves(void (*put)(unsigned long, unsigned short))
             }
             s = (s >> 1) | ((((s >> 0) ^ (s >> tap)) & 1) << 14);
         }
-        /* (the first step is a 1) */
-        put((k ? SND_NOISE_S : SND_NOISE_L) + n * 2, (unsigned short)-2370);
-        put((k ? SND_NOISE_S8 : SND_NOISE_L8) + n8 * 16, (unsigned short)-2370);
-        put((k ? SND_NOISE_S64 : SND_NOISE_L64) + n64 * 128, (unsigned short)-2370);
+        s = k ? (0x2CCu & 1u) : 1u;       /* (the first step again) */
+        s = (unsigned short)(s ? 0 : -7000);
+        put((k ? SND_NOISE_S : SND_NOISE_L) + n * 2, (unsigned short)s);
+        put((k ? SND_NOISE_S8 : SND_NOISE_L8) + n8 * 16, (unsigned short)s);
+        put((k ? SND_NOISE_S64 : SND_NOISE_L64) + n64 * 128, (unsigned short)s);
     }
 }
 
@@ -239,12 +252,13 @@ static void snd_fill_exp(void (*put)(unsigned long, unsigned short), int vrc7)
         return;
     }
     /* VRC6 pulse: 16 steps counting 15 down to 0, high while the step is
-     * <= D (duty D+1 of 16); same level per volume step as the 2A03's */
+     * <= D (duty D+1 of 16); same level per volume step as the 2A03's, upside down (nesdev
+     * wiki), so this and the saw go from 0 down */
     for (j = 0; j < SND_V6P_SETS; j++)
         for (d = 0; d < 8; d++)
             for (i = 0; i <= SND_WAVE_N; i++)
                 put(SND_V6PULSE + ((j * 8 + d) * SND_WAVE_N + i) * 2,
-                    (unsigned short)((15 - (((i << j) & 255) >> 4)) <= d ? 3615 : -3615));
+                    (unsigned short)((15 - (((i << j) & 255) >> 4)) <= d ? -7230 : 0));
     /* VRC6 saw: the accumulator after k of its 7 steps holds k x A (output
      * its top 5 bits): a staircase of 7 steps; full scale here is A = 42
      * (6 x 42 / 8 = 31.5 volume steps, 15183 peak to peak at 482 a step) */
@@ -252,7 +266,7 @@ static void snd_fill_exp(void (*put)(unsigned long, unsigned short), int vrc7)
         for (i = 0; i <= SND_WAVE_N; i++) {
             k = ((((i << j) & 255) * 7) >> 8);
             put(SND_V6SAW + (j * SND_WAVE_N + i) * 2,
-                (unsigned short)(short)(((long)k * 2 - 6) * 7591 / 6));
+                (unsigned short)(short)(-(long)k * 7591 / 3));
         }
 }
 

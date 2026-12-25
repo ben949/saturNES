@@ -12,9 +12,10 @@ typedef struct {
 } ui_target_t;
 
 typedef struct {
-    const char *const *names;
-    const uint8_t *has_save;       /* may be NULL */
+    const char *(*item)(int k, int *is_folder);   /* the name of line k (valid until the next call) */
+    const char *folder;            /* the folder shown, NULL: the first list */
     int count, cursor;
+    int kind;                      /* of the line under the cursor: 2 is a folder */
     const char *message;           /* or NULL */
     const char *hint;              /* a line about the game under the cursor, or NULL */
 } ui_menu_t;

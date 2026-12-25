@@ -45,19 +45,19 @@
 
 
 #define SLOTS        6        /* building, 2 waiting, linked, pending, shown */
-/* Stretch to fill (320 mode): NBG0 zoomed ~1.25x across screen width
- * (ZMXDN0 = 0xCD00, fractional part 205/256 in bits 15..8) and sprites
- * scaled proportionally by VDP1 to match pixel-for-pixel. */
+/* Stretch to fill: the display runs with 640 dots a line, so that each NES pixel is 2 or
+ * 3 dots wide (with 320 it was 1 or 2: one eye of a face twice as wide as the other).
+ * NBG0 is zoomed by VDP2 (WIDE_STEP / 256 NES pixels a dot), and the sprites' rows are
+ * stretched here at just the same dots. 4:3 has 320 dots, and none of this. */
+#define WIDE_STEP    102u
 static int _wide;
-#define W_LEFT       0
-#define W_RIGHT      320
-static uint16_t _wx[264 + 1];    /* full width: screen x where NES x starts */
-/* Full width: a sprite at NES x covers 9 or 10 screen pixels, VDP2's
- * zoom showing one or two of its 8 pixels twice. Stretching a pattern row
- * is then: keep nibbles 0..a, nibbles a..b moved one nibble right, nibbles
- * b..7 two (a, b: the doubled pixels). _wm[x]: those three masks. (Constant
- * shifts only: the SH-2 has no variable shift, and a per-pixel shift was
- * 4x slower.) In low work RAM. */
+static int _hires;               /* the display is in the 640 mode */
+static uint16_t _wx[264 + 1];    /* full width: dot where NES x starts */
+/* Full width: a sprite is 20 or 21 dots wide, in characters of 24. A row of 8 pixels is
+ * stretched two pixels at a time: _wt[t][4 * left + right] are the two words (of three)
+ * that a pair gives, _wi[x] the table for each of the four pairs of a sprite at NES x.
+ * (No shift by a variable: the SH-2 has none.) In low work RAM. */
+#define WT_MAX       16
 
 #define X_OFFSET     32
 
@@ -97,7 +97,9 @@ static uint16_t _wx[264 + 1];    /* full width: screen x where NES x starts */
 #define _set_of      ((uint8_t *)(VIDEO_LW + 0x800))              /* colour set of each recorded line */
 #define SLOT_COL(s)  ((volatile uint16_t *)((VIDEO_LW + 0xC00 + (uint32_t)(s) * 0x100) | 0x20000000UL))
                                      /* a slot's colours: [set][0-15 background, 16-31 sprites] */
-#define _wm          ((uint32_t (*)[3])(VIDEO_LW + 0x1200))       /* [256][3], to 0x1E00 */
+#define _wt          ((uint32_t (*)[16][2])(VIDEO_LW + 0x1200))   /* [WT_MAX], to 0x1A00 */
+#define _wi          ((uint8_t (*)[4])(VIDEO_LW + 0x1A00))        /* [256], to 0x1E00 */
+#define _wp          ((uint8_t *)(VIDEO_LW + 0x1E00))             /* [256]: which of the 9 ways to stretch 8 pixels */
 
 #define V1_HEADER    0x00000
 #define V1_JUMP      0x00040
@@ -105,7 +107,16 @@ static uint16_t _wx[264 + 1];    /* full width: screen x where NES x starts */
 #define V1_WIPE      0x00080         /* a black rectangle, then on to a slot's list */
 #define V1_LIST(s)   (0x01000 + (s) * 0x900)
 #define V1_CHARS     0x10000
-#define V1_WIDE(s)   (0x30000 + (s) * 0x2000)
+#define V1_WIDE(s)   (0x30000 + (s) * 0x3000)                    /* 64 x WIDE_CHAR */
+#define WIDE_CHAR    192u
+/* Stretched sprites are kept: one that was made in the last frames is used again, wherever it is
+ * on the screen (there are only 9 ways to stretch a row). 256 pairs; _ws says what each is of. */
+#define V1_KEPT      0x42000                                     /* 512 x WIDE_CHAR, to 0x5A000 */
+#define WS_N         512u
+#define _ws          ((ws_t *)0x002FA000UL)                      /* low work RAM, to 0x2FB000 */
+typedef struct { uint32_t what, ver; } ws_t;
+static uint8_t _ws_used[WS_N];   /* the frame that used it last (lowest 8 bits) */
+static uint8_t _ws_now;
 
 
 #define VDP2_REG16(off) (*(volatile uint16_t *)VDP2(off))
@@ -228,6 +239,12 @@ static const uint16_t *_rgb;
 static ppu_page_t *_pool;
 static const uint8_t *_pool_mem;
 
+/* 640 dots: a page of cells written while the picture is drawn is written once more in the
+ * vertical blank (_pages_again), in case a word was lost. Written by the drawing CPU
+ * (_again_in) and the vblank interrupt (_again_out). */
+static volatile uint8_t _again[64] __uncached;
+static volatile uint32_t _again_in __uncached, _again_out __uncached;
+
 /* drawing CPU only */
 static int32_t _building = -1;
 /* per-frame work counters, shown on the stats overlay (slave side, reset by
@@ -321,6 +338,22 @@ _vdp1_cmd(uint32_t addr, const uint16_t w[16])
         int i;
         for (i = 0; i < 16; i++)
                 d[i] = w[i];
+}
+
+/* VDP1's picture: 320 dots of 16 bits (sprite type 0), or 640 of 8 (type 8) */
+static void
+_vdp1_format(int hi)
+{
+        const vdp1_env_t env = {
+                .bpp          = hi ? VDP1_ENV_BPP_8 : VDP1_ENV_BPP_16,
+                .rotation     = VDP1_ENV_ROTATION_0,
+                .hdtv         = VDP1_ENV_HDTV_OFF,
+                .color_mode   = VDP1_ENV_COLOR_MODE_PALETTE,
+                .sprite_type  = hi ? 8 : 0,
+                .erase_color  = RGB1555(0, 0, 0, 0),
+                .erase_points = { { 0, 0 }, { hi ? 639 : 319, 239 } }
+        };
+        vdp1_env_set(&env);
 }
 
 void
@@ -451,18 +484,7 @@ video_init(const uint16_t *nes_rgb555, ppu_page_t *pool, const uint8_t *pool_mem
         /* VDP1: 16-bit frame buffer, sprite type 0 (2 priority bits, 11-bit
          * colour), erased every frame; draws the command table from the top
          * at every frame change. */
-        {
-                const vdp1_env_t env = {
-                        .bpp          = VDP1_ENV_BPP_16,
-                        .rotation     = VDP1_ENV_ROTATION_0,
-                        .hdtv         = VDP1_ENV_HDTV_OFF,
-                        .color_mode   = VDP1_ENV_COLOR_MODE_PALETTE,
-                        .sprite_type  = 0,
-                        .erase_color  = RGB1555(0, 0, 0, 0),
-                        .erase_points = { { 0, 0 }, { 319, 239 } }
-                };
-                vdp1_env_set(&env);
-        }
+        _vdp1_format(0);
         {
                 const uint16_t sysclip[16] = { 0x0009, 0, 0, 0, 0, 0, 0, 0, 0, 0, 351, 239, 0, 0, 0, 0 };
                 const uint16_t local[16]   = { 0x000A, 0, 0, 0, 0, 0, X_OFFSET, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
@@ -488,30 +510,72 @@ video_init(const uint16_t *nes_rgb555, ppu_page_t *pool, const uint8_t *pool_mem
 void
 video_set_wide(int on)
 {
-        uint32_t x;
+        uint32_t x, k, t, used = 0;
+        uint8_t ways = 0;
+        uint32_t made[WT_MAX];
+
         for (x = 0; x < sizeof _wx / sizeof _wx[0]; x++)
-                _wx[x] = (uint16_t)(((x * 0x10000u) + 0xCCFFu) / 0xCD00u); /* exact inverse of ZMXDN0 = 0xCD00 */
+                _wx[x] = (uint16_t)((x * 256u + WIDE_STEP - 1u) / WIDE_STEP);   /* the first dot that shows it */
         for (x = 0; x < 256u; x++) {
-                const uint32_t s0 = _wx[x];
-                const uint32_t w = _wx[x + 8u] - s0;
-                uint32_t k, seen = 0, dup[2] = { 8u, 8u }, nd = 0;
-                for (k = 0; k < w; k++) {
-                        const uint32_t t = (((s0 + k) * 0xCD00u) >> 16) - x;
-                        if (seen & (1u << t)) {
-                                if (nd < 2u)
-                                        dup[nd++] = t;
+                for (k = 0; k < 4u; k++) {
+                        const uint32_t p = x + 2u * k, at = _wx[p] - _wx[x];
+                        const uint32_t w0 = _wx[p + 1u] - _wx[p], w1 = _wx[p + 2u] - _wx[p + 1u];
+                        const uint32_t id = (k << 16) | (at << 8) | (w0 << 4) | w1;
+                        for (t = 0; t < used && made[t] != id; t++) {
                         }
-                        seen |= 1u << t;
+                        if (t == used && used < WT_MAX) {        /* (15 of them) */
+                                uint32_t v, i;
+                                made[used++] = id;
+                                for (v = 0; v < 16u; v++) {
+                                        uint32_t *const o = _wt[t][v];
+                                        o[0] = o[1] = 0;
+                                        for (i = 0; i < w0 + w1; i++) {
+                                                const uint32_t d = at + i - (k >= 2u ? 8u : 0u);
+                                                o[d >> 3] |= (i < w0 ? v >> 2 : v & 3u) << (28u - 4u * (d & 7u));
+                                        }
+                                }
+                        }
+                        _wi[x][k] = (uint8_t)t;
                 }
-                {
-                        const uint32_t a = dup[0] > 7u ? 7u : dup[0], b = dup[1];
-                        _wm[x][0] = 0xFFFFFFFFu << (4u * (7u - a));
-                        _wm[x][1] = (a == 0u ? 0xFFFFFFFFu : (0xFFFFFFFFu >> (4u * a))) &
-                                    (b > 7u ? 0xFFFFFFFFu : (0xFFFFFFFFu << (4u * (7u - b))));
-                        _wm[x][2] = b > 7u ? 0u : (0xFFFFFFFFu >> (4u * b));
+                for (k = 0; *(const uint32_t *)_wi[k] != *(const uint32_t *)_wi[x]; k++) {
                 }
+                _wp[x] = (k < x) ? _wp[k] : ways++;
         }
         _wide = on != 0;
+}
+
+/* 640 dots a line (VDP1 with 8 bits a pixel) or 320 (16 bits): dark for four fields, until
+ * both of VDP1's pictures were wiped in the new format. No game runs meanwhile. */
+static void
+_res_set(int hi)
+{
+        int n;
+
+        if (hi == _hires)
+                return;
+        _hires = hi;
+        VDP2_REG16(0x000) = (uint16_t)(0x0010 | (hi ? 2 : 0));     /* TVMD: off, 240 lines */
+        for (n = 0; n < 4; n++) {
+                const uint32_t f = _field;
+                while (_field == f) {
+                }
+                if (n != 0)
+                        continue;
+                _vdp1_format(hi);
+                VDP2_REG16(0x0E0) = hi ? 8 : 0;              /* SPCTL: type 8: bit 7 behind the background, 7 of colour */
+                VDP2_REG16(0x0E6) = hi ? (SPR_CRAM >> 8) << 4 : 0;   /* CRAOFB: type 0 has the whole number itself */
+                /* the picture is read in four slots, not eight. The three for the CPU are next to
+                 * each other: with the cells read between them (0xE4EE) some of the CPU's words
+                 * never got into VRAM on a real Saturn (light dashes in the background). */
+                VDP2_REG16(0x010) = hi ? 0x4EEE : 0x4444;    /* A0: NBG0 cells */
+                VDP2_REG16(0x014) = hi ? 0x1EEE : 0x1111;    /* A1: NBG1 map */
+                VDP2_REG16(0x018) = hi ? 0x0EEE : 0x0000;    /* B0: NBG0 maps */
+                VDP2_REG16(0x01C) = hi ? 0x5EEE : 0x5555;    /* B1: NBG1 cells */
+                VDP2_REG16(0x088) = hi ? 0 : 1;              /* ZMXIN1, ZMXDN1: the text twice as wide */
+                VDP2_REG16(0x08A) = hi ? 0x8000 : 0;
+                *(volatile uint16_t *)VDP1_VRAM(V1_HEADER + 20) = hi ? 639 : 351;    /* system clip */
+        }
+        VDP2_REG16(0x000) = (uint16_t)(0x8010 | (hi ? 2 : 0));
 }
 
 void
@@ -520,23 +584,19 @@ video_game_begin(void)
         int c;
 
         _alarm = 0;
+        _res_set(_wide);
         for (c = 0; c < TEXT_COLS; c++)
                 _text_column(c, (!_wide && (c < 4 || c >= 36)) ? 1 : ' ');
-        /* NBG0 X coordinate increment: 1.0 in 4:3, 205/256 (0xCD00 in bits 15..8) stretched */
+        /* NBG0 X coordinate increment: 1.0 in 4:3 */
         VDP2_REG16(0x078) = _wide ? 0 : 1;           /* ZMXIN0 */
-        VDP2_REG16(0x07A) = _wide ? 0xCD00 : 0;      /* ZMXDN0 */
-        /* window 0: the left edge (x in units of 1/2); window 1 (full
-         * width): the right edge. Inside them NBG0 and sprites are hidden. */
+        VDP2_REG16(0x07A) = _wide ? WIDE_STEP << 8 : 0;      /* ZMXDN0 */
+        /* window 0: NES x 0-7 at full width. Inside it NBG0 and sprites can be hidden. */
         VDP2_REG16(0x0C0) = 0;                       /* WPSX0 */
         VDP2_REG16(0x0C2) = 0;                       /* WPSY0 */
-        VDP2_REG16(0x0C4) = 9 << 1;                  /* WPEX0 */
+        VDP2_REG16(0x0C4) = (uint16_t)(_wx[8] - 1u); /* WPEX0 */
         VDP2_REG16(0x0C6) = 239;                     /* WPEY0 */
-        VDP2_REG16(0x0C8) = W_RIGHT << 1;            /* WPSX1 */
-        VDP2_REG16(0x0CA) = 0;
-        VDP2_REG16(0x0CC) = 359 << 1;                /* WPEX1 */
-        VDP2_REG16(0x0CE) = 239;
-        VDP2_REG16(0x0D0) = 0;                       /* WCTLA: NBG0 W0, W1 */
-        VDP2_REG16(0x0D4) = 0;                       /* WCTLC: sprites W0, W1 */
+        VDP2_REG16(0x0D0) = 0;                       /* WCTLA: NBG0 */
+        VDP2_REG16(0x0D4) = 0;                       /* WCTLC: sprites */
         /* VDP1 local coordinates: NES x 0 at screen x 32, or 0 */
         *(volatile uint16_t *)VDP1_VRAM(V1_HEADER + 0x20 + 12) = _wide ? 0 : X_OFFSET;
         /* A new game reuses pool pages and slots: forget what VRAM holds. */
@@ -544,6 +604,9 @@ video_game_begin(void)
                 _uploaded_bg[c] = 0xFFFFFFFFu;
                 _uploaded_spr[c] = 0xFFFFFFFFu;
         }
+        _again_out = _again_in;
+        for (c = 0; c < (int)WS_N; c++)
+                _ws[c].what = 0;
         for (c = 0; c < SLOTS; c++)
                 _map_sig[c].valid = 0;
         _buf_slot = -1;
@@ -572,7 +635,7 @@ video_game_end(void)
         VDP2_REG16(0x020) = 0x0002;                  /* BGON: NBG1 only */
         *(volatile uint16_t *)BACK_SCREEN = 0;
         _back_from(BACK_SCREEN, 0);
-
+        _res_set(0);                    /* (the menus have 320 dots) */
 }
 COLD_END
 
@@ -606,6 +669,28 @@ _upload_vram(volatile uint32_t *dst, uint32_t idx)
 }
 
 static uint32_t
+_page_ver(uint32_t idx)
+{
+        return _pool[idx].created ^ ((uint32_t)_pool[idx].key << 8);
+}
+
+static void
+_pages_again(void)
+{
+        int n;
+
+        for (n = 0; n < 2 && _again_out != _again_in; n++) {
+                const uint32_t idx = _again[_again_out & 63u];
+                const volatile uint32_t *const up =
+                    (const volatile uint32_t *)((uintptr_t)&_uploaded_bg[idx] | 0x20000000UL);
+                /* (not if the page has become another one: that is uploaded and comes here too) */
+                if (*up == _page_ver(idx))
+                        _upload_vram((volatile uint32_t *)(CELLS + idx * 2048), idx);
+                _again_out = _again_out + 1;
+        }
+}
+
+static uint32_t
 _need_page_bg(const uint8_t *dp)
 {
         const uint32_t idx = _page_index(dp);
@@ -614,6 +699,10 @@ _need_page_bg(const uint8_t *dp)
                 _upload_vram((volatile uint32_t *)(CELLS + idx * 2048), idx);
                 _uploaded_bg[idx] = ver;
                 video_c_bg++;
+                if (_hires && _again_in - _again_out < 64u) {
+                        _again[_again_in & 63u] = (uint8_t)idx;
+                        _again_in = _again_in + 1;
+                }
         }
         return idx;
 }
@@ -1309,6 +1398,7 @@ video_build(const ppu_frame_t *f)
         }
         st = &_slot[s];
         _building = s;
+        _ws_now++;
         video_c_bg = video_c_spr = video_c_alt = video_c_full = 0;
 
         /* Resolve each scanline's recorded state and loopy v without copying
@@ -1333,6 +1423,15 @@ video_build(const ppu_frame_t *f)
                         _line_v[line] = cur_v;
                         if (bg == NULL && (cur->mask & 0x08))
                                 bg = cur;
+                        /* the rest of a tile row without a record: only fine Y counts up */
+                        if (!f->rec[line] && cur->mask) {
+                                while (line < 239 && !f->rec[line + 1] && (cur_v & 0x7000) != 0x7000) {
+                                        line++;
+                                        cur_v = (uint16_t)(cur_v + 0x1000);
+                                        _line_src[line] = (uint8_t)cur_idx;
+                                        _line_v[line] = cur_v;
+                                }
+                        }
                 }
         }
         if (bg == NULL)
@@ -1387,8 +1486,23 @@ video_build(const ppu_frame_t *f)
                                 x = 0;
                                 y = 240 + (line & 15);                /* blank rows */
                         }
-                        _ls_buf[line * 2] = ((x - xoff) & 0x7FF) << 16;
-                        _ls_buf[line * 2 + 1] = (y & 0x7FF) << 16;
+                        x = ((x - xoff) & 0x7FF) << 16;
+                        y = (y & 0x7FF) << 16;
+                        _ls_buf[line * 2] = x;
+                        _ls_buf[line * 2 + 1] = y;
+                        /* the lines that go on from this one, as above */
+                        if (run) {
+                                const uint8_t alt = _linealt[line];
+                                uint32_t *o = &_ls_buf[line * 2 + 2];
+                                while (line < 239 && !f->rec[line + 1] && _linealt[line + 1] == alt &&
+                                       (py & 255u) != 239u && (py & 255u) != 255u) {
+                                        line++;
+                                        py++;
+                                        y += 1u << 16;
+                                        *o++ = x;
+                                        *o++ = y;
+                                }
+                        }
                 }
         }
         scu_dma_transfer(1, (void *)LSTAB(s), _ls_buf, sizeof(_ls_buf));
@@ -1440,32 +1554,82 @@ video_build(const ppu_frame_t *f)
                                 c[3] = (uint16_t)(((o[2] & 0x20) ? 0x4000 : 0) | (SPR_CRAM + (uint32_t)_set_of[_line_src[y]] * 64 + (o[2] & 3) * 16));
                                 if (_wide) {
                                         const uint32_t sx = o[3];
-                                        const uint32_t ma = _wm[sx][0], mb = _wm[sx][1], mc = _wm[sx][2];
+                                        const uint32_t set = _set_of[_line_src[y]];
+                                        const uint8_t *const wi = _wi[sx];
+                                        const uint8_t *const t0 = (const uint8_t *)_wt[wi[0]], *const t1 = (const uint8_t *)_wt[wi[1]];
+                                        const uint8_t *const t2 = (const uint8_t *)_wt[wi[2]], *const t3 = (const uint8_t *)_wt[wi[3]];
                                         const uint32_t pidx = _page_index(ppu_line_spr(f, l)[slot]);
                                         const uint32_t *src = (const uint32_t *)((uintptr_t)(_pool_mem + pidx * PPU_PAGE_BYTES + (tile & 63u) * 32u) | 0x20000000UL);
-                                        const uint32_t waddr = V1_WIDE(s) + (uint32_t)n * 128u;
-                                        volatile uint32_t *dst = (volatile uint32_t *)VDP1_VRAM(waddr);
+                                        uint32_t waddr = V1_WIDE(s) + (uint32_t)n * WIDE_CHAR;
+                                        volatile uint32_t *dst;
                                         const int hflip = (o[2] & 0x40) != 0;
                                         int r;
+                                        int make = 1;
+                                        if (r0 == 0 && (sh & 7) == 0) {
+                                                /* (a frame's list may still be drawn four frames later: an entry
+                                                 * is only given away when it was not used for longer) */
+                                                const uint32_t what = 0x80000000u | (uint32_t)_wp[sx] << 15 | (set >> 1) << 14 |
+                                                    (uint32_t)(sh >> 4) << 13 | (uint32_t)hflip << 12 | (tile & 63u) << 6 | pidx;
+                                                const uint32_t ver = _page_ver(pidx);
+                                                uint32_t e = ((tile + (pidx << 3) + ((uint32_t)_wp[sx] << 5) + ((uint32_t)hflip << 7)) & (WS_N / 2 - 1)) * 2;
+                                                if (_ws[e].what != what || _ws[e].ver != ver) {
+                                                        e++;
+                                                        if (_ws[e].what != what || _ws[e].ver != ver) {
+                                                                if ((uint8_t)(_ws_now - _ws_used[e - 1]) > (uint8_t)(_ws_now - _ws_used[e]))
+                                                                        e--;
+                                                                if (_ws[e].what != 0 && (uint8_t)(_ws_now - _ws_used[e]) < 8u)
+                                                                        e = WS_N;       /* (both in use: not kept) */
+                                                        } else {
+                                                                make = 0;
+                                                        }
+                                                } else {
+                                                        make = 0;
+                                                }
+                                                if (e < WS_N) {
+                                                        _ws[e].what = what;
+                                                        _ws[e].ver = ver;
+                                                        _ws_used[e] = _ws_now;
+                                                        waddr = V1_KEPT + e * WIDE_CHAR;
+                                                }
+                                        }
+                                        dst = (volatile uint32_t *)VDP1_VRAM(waddr);
                                         src += r0;
-                                        for (r = 0; r < sh; r++) {
+                                        for (r = 0; make && r < sh; r++) {
                                                 uint32_t row = src[r];
                                                 if (row == 0u) {
                                                         dst[0] = 0u;
                                                         dst[1] = 0u;
+                                                        dst[2] = 0u;
                                                 } else {
+                                                        const uint32_t *p0, *p1, *p2, *p3;
+                                                        uint32_t w0, w1, w2;
                                                         if (hflip) {    /* nibble order reversed */
                                                                 row = ((row >> 4) & 0x0F0F0F0Fu) | ((row & 0x0F0F0F0Fu) << 4);
                                                                 row = __builtin_bswap32(row);
                                                         }
-                                                        dst[0] = (row & ma) | ((row & mb) >> 4) | ((row & mc) >> 8);
-                                                        dst[1] = ((row & mb & 0xFu) << 28) | ((row & mc & 0xFFu) << 24);
+                                                        row |= row >> 2;        /* each byte's low 4 bits: its two pixels */
+                                                        p0 = (const uint32_t *)(t0 + ((row >> 21) & 0x78u));
+                                                        p1 = (const uint32_t *)(t1 + ((row >> 13) & 0x78u));
+                                                        p2 = (const uint32_t *)(t2 + ((row >> 5) & 0x78u));
+                                                        p3 = (const uint32_t *)(t3 + ((row << 3) & 0x78u));
+                                                        w0 = p0[0] | p1[0];
+                                                        w1 = p1[1] | p2[0] | p3[0];
+                                                        w2 = p2[1] | p3[1];
+                                                        if (set & 2u) { /* (rare) colour sets 2, 3: colours 5-7 */
+                                                                w0 |= ((w0 | (w0 >> 1)) & 0x11111111u) << 2;
+                                                                w1 |= ((w1 | (w1 >> 1)) & 0x11111111u) << 2;
+                                                                w2 |= ((w2 | (w2 >> 1)) & 0x11111111u) << 2;
+                                                        }
+                                                        dst[0] = w0;
+                                                        dst[1] = w1;
+                                                        dst[2] = w2;
                                                 }
-                                                dst += 2;
+                                                dst += 3;
                                         }
                                         c[0] = (uint16_t)((o[2] & 0x80) ? 0x20 : 0); /* normal unscaled sprite, H-flip baked in */
+                                        c[3] = (uint16_t)(((o[2] & 0x20) ? 0x80 : 0) | ((set & 1u) << 6) | (o[2] & 3) * 16);
                                         c[4] = (uint16_t)(waddr >> 3);
-                                        c[5] = (uint16_t)((2 << 8) | sh);            /* 16 px wide (9-10 active + transparent pad) */
+                                        c[5] = (uint16_t)((3 << 8) | sh);            /* 24 dots wide (20-21 used) */
                                         c[6] = _wx[sx];
                                         c[7] = (uint16_t)y;
                                 } else {
@@ -1477,7 +1641,7 @@ video_build(const ppu_frame_t *f)
                                                         /* VDP1 starts at 8 bytes, two rows: a copy */
                                                         const uint32_t *src = (const uint32_t *)((uintptr_t)(_pool_mem + _page_index(ppu_line_spr(f, l)[slot]) * PPU_PAGE_BYTES + (tile & 63u) * 32u) | 0x20000000UL) + r0;
                                                         volatile uint32_t *dst;
-                                                        caddr = V1_WIDE(s) + (uint32_t)n * 128u;
+                                                        caddr = V1_WIDE(s) + (uint32_t)n * WIDE_CHAR;
                                                         dst = (volatile uint32_t *)VDP1_VRAM(caddr);
                                                         for (sy = 0; sy < sh; sy++)
                                                                 dst[sy] = src[sy];
@@ -1500,11 +1664,11 @@ video_build(const ppu_frame_t *f)
                 }
                 st->x0 = (int16_t)x0;
                 st->y0 = (int16_t)y0;
-                st->x1 = (int16_t)(x1 + (_wide ? 15 : 7));
+                st->x1 = (int16_t)(x1 + (_wide ? 23 : 7));
                 st->y1 = (int16_t)(y1 - 1);
-                /* about 1,700 pixels a line; a sprite is at most 16 x 16 and some 70
-                 * clocks to set up */
-                st->lines = (uint16_t)(n / 4 + 2);
+                /* about 1,700 pixels a line; a sprite is at most 8 x 16 (24 x 16 at full
+                 * width) and some 70 clocks to set up */
+                st->lines = (uint16_t)(n / (_wide ? 3 : 4) + 2);
                 cmd[n * 16] = 0x8000;
                 scu_dma_transfer_wait(1);
 
@@ -1673,9 +1837,11 @@ video_vblank(void)
                 {
                         const volatile uint16_t *c = SLOT_COL(s);
                         for (p = 0; p < st->sets * 4; p++) {
+                                /* (full width: 7 bits of colour, so sets 2 and 3 are behind 0 and 1) */
+                                const int sp = SPR_CRAM + (_hires ? (p & 7) * 16 + (p >> 3) * 4 : p * 16);
                                 for (i = 1; i < 4; i++) {
                                         cram[p * 16 + i] = c[i];
-                                        cram[SPR_CRAM + p * 16 + i] = c[16 + i];
+                                        cram[sp + i] = c[16 + i];
                                 }
                                 c += (p & 3) == 3 ? 20 : 4;     /* (the next palette, set) */
                         }
@@ -1693,7 +1859,7 @@ video_vblank(void)
                                 /* window 0 grows over NES x 0-7: NBG0 and
                                  * sprites hidden there (the back screen,
                                  * the NES backdrop colour, shows) */
-                                /* NES x 0-7 is screen x 0-9: window 0 */
+                                /* (window 0) */
                                 VDP2_REG16(0x0D0) = (st->left_clip & 1) ? 0x0002 : 0; /* WCTLA: NBG0 W0 */
                                 VDP2_REG16(0x0D4) = (st->left_clip & 2) ? 0x0200 : 0; /* WCTLC: sprite W0 */
                         } else {
@@ -1729,4 +1895,6 @@ video_vblank(void)
                 _drawn = h;
         }
         _unlock();
+        if (_hires)
+                _pages_again();
 }

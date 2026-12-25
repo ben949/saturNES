@@ -7,6 +7,7 @@ This emulator is only tested on a SAROO with the 16 MB expansion. There are mode
 If you want to build this emulator, you will need to install libyaul (https://github.com/yaul-org/libyaul), along with xorriso, a C compiler (gcc for example) and Python 3. 
 No games are included, so, you will need to make a "roms" folder in the same directory as the Makefile (project root) and put your .nes ROMs in there.
 For Famicom Disk System games, put the .fds files in "roms" too, and the Disk System BIOS (8 KB) in a "bios" folder next to it, named "disksys.rom".
+You can sort your games into folders inside "roms" (and folders inside those); the game list on the Saturn shows the same folders. There is no limit to the number of games, only to what fits on the disc image (about 700 MB). If two games would use the same save file, "make" says so.
 Once all of this is done, you just need to run "source ~/.yaul.env (or wherever your yaul environment file is)" and "make" in the project root, and it will make a saturNES directory which contains the bin/cue for your SAROO, which you just put in the SAROO/ISO folder on your SD card, assuming your SAROO is fully set up. Enjoy!
 
 DISCLAIMER: This emulator has not been thorougly tested even on hardware, and emulator support (Yabause, Ymir) is not guarenteed. If you find a bug, make an issue so it can be fixed. 
@@ -26,7 +27,7 @@ DISCLAIMER: This emulator has not been thorougly tested even on hardware, and em
 | L + R | Statistics on / off |
 | A + B + C + Start | Save, and back to the game list |
 
-In the game list, L and R move a page up or down, C opens the saves and X, Y or Z opens the settings. L and R also work in the list of saves.
+In the game list, A opens a folder or starts a game, B goes back to the folder before, up and down choose a game on the page, L and R turn the page, C opens the saves and X, Y or Z opens the settings. In the list of saves L and R move a page up or down too.
 
 ## Saving: leave the game before you switch off!
 

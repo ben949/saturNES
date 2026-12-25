@@ -2376,8 +2376,14 @@ static void apu_reg_write(nes_t *n, uint16_t a, uint8_t v)
     apu_catch_up(n);
     if (a == 0x4011)
         n->dac_writes++;                     /* (the frontend's DMC decode: a DAC jump) */
-    if (a == 0x4015 && (v & 0x10) && n->apu.dmc.remaining == 0 && n->on_dmc_start)
-        n->on_dmc_start(n);
+    if (a == 0x4015) {
+        if (!(v & 0x10)) {
+            if (n->apu.dmc.remaining)
+                n->dmc_cut = n->apu.dmc.remaining;
+        } else if (n->apu.dmc.remaining == 0 && n->on_dmc_start) {
+            n->on_dmc_start(n);
+        }
+    }
     apu_write(&n->apu, (uint8_t)(a - 0x4000), v);
     cpu_set_irq(&n->cpu, APU_IRQ_SOURCE, apu_irq(&n->apu));
     if (n->alog && n->alog->count < APU_LOG_MAX) {

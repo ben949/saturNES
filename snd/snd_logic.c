@@ -15,7 +15,6 @@
  *   slots 13-24 VRC7     - six FM channels, see snd_fm.h
  * The result is a list of time-stamped register writes (snd_shared.h) that
  * the 68000 (driver.c) plays at the right moments.
- *
  */
 #include <stdint.h>
 #include "src/apu.h"
@@ -69,6 +68,7 @@ static apu_t lg;
 static uint16_t w0[NCH];                 /* slot word 0 without KYONB/KYONEX */
 static uint16_t kon[NCH];                /* KYONB as last set */
 static uint16_t s_pitch[NCH], s_tl[NCH], s_sa[NCH];
+static uint16_t s_tl_tri;                /* the triangle's TL when it last ran */
 static uint8_t retrig[NCH];
 /* Pulse phase. The NES restarts a pulse's sequencer on a $4003/$4007
  * write; the slot is restarted up to a tick later, so it starts that much
@@ -94,9 +94,13 @@ typedef char _dmc_n_check[(DMC_END == X0) ? 1 : -1];
 static uint16_t dmc_at, dmc_n;
 static uint8_t dmc_s = DMC;              /* the DMC slot playing now */
 static uint32_t dmc_end;                 /* now_abs when its sample is over */
+static uint32_t dmc_data_end;            /* and when its last bits are out (the level's decay follows) */
 /* stopping a slot: TL is raised in 8 steps (about 6 ms) before the key off,
  * because an instant cut of a level that is not zero yet is a click. One
  * countdown per DMC slot, so two can stop at the same time. */
+static uint8_t touched;                  /* a register was written since the last update */
+static uint8_t dmc_after = 0xFF;         /* the DAC level when the sample is over (0xFF: it is) */
+static uint8_t tri_halt = 255;           /* TL of the stopped triangle, 0: it runs */
 static uint8_t dmc_fade[DMC_N];          /* steps left */
 static uint16_t dmc_fade_tl[DMC_N];
 
@@ -211,6 +215,7 @@ static void sources_init(void)
         slot_source(s, SND_V6PULSE, 0, SND_WAVE_N - 1, 0, 1);
         s_sa[s] = 0xFFFF;                /* (set again at first use) */
     }
+    tri_halt = 255;
     for (s = FM0; s < FM0 + 6; s++)      /* VRC7 modulators: only their carrier hears them */
         emit((uint16_t)(s * 0x20 + 0x16), 0);
     /* tonal channels run all the time; silence is TL 255 */
@@ -279,6 +284,8 @@ static void apply(uint8_t reg, uint8_t val)
         if (i < 8 && (i & 3) != 1) {     /* (no sweep units) */
             apu_write(&lg5, i, val);
             if ((i & 3) == 3) {          /* the sequencer starts over */
+                /* (its length counters run at 240 Hz, twice the 2A03's: half the length) */
+                lg5.pulse[i >> 2].length >>= 1;
                 retrig[X0 + (i >> 2)] = 1;
                 x_retrig_at[i >> 2] = ev_abs;
             }
@@ -297,6 +304,16 @@ static void apply(uint8_t reg, uint8_t val)
         }
         return;
     }
+    if (reg == SND_PSEUDO_LVL) {
+        lg.dmc.output = val & 0x7F;
+        return;
+    }
+    if (reg == SND_PSEUDO_LVL + 1) {
+        dmc_after = val & 0x7F;
+        return;
+    }
+    if (reg == 0x11)
+        dmc_after = 0xFF;                /* (the game sets the level itself) */
     if (reg == 0x15 && !(val & 0x10)) {
         dmc_on = 0;                      /* (keyed off at the next update) */
         retrig[DMC] = 0;
@@ -405,7 +422,7 @@ static void vrc6_update(void)
             s_sa[s] = key;
         }
         if (on)
-            set_tl(s, pulse_tl[r[0] & 15]);
+            set_tl(s, vrc6_tl[r[0] & 15]);
     }
     {
         const uint8_t *r = &v6r[8];
@@ -461,22 +478,29 @@ static void mmc5_update(void)
             s_sa[s] = key;
         }
         if (on && v)
-            set_tl(s, pulse_tl[v]);
+            set_tl(s, pulse_tl[(v & 15) * 16]);
     }
 }
 
 static void update(void)
 {
     int c;
-    /* each pulse's volume when sounding (0 when not): two together are
-     * compressed by the NES's mixer (pulse_pair_tl) */
+    /* each pulse's mean level (its volume for the part of the time that it is high): two
+     * together are compressed by the NES's mixer (pulse_tl) */
     uint8_t pv[2];
-    /* the DMC's DAC level turns the triangle and noise down (index d / 4) */
-    const uint8_t dl = (uint8_t)((lg.dmc.output & 0x7F) >> 2);
+    if (dmc_after != 0xFF && !retrig[DMC] && (!dmc_on || (int32_t)(dmc_data_end - now_abs) <= 0)) {
+        lg.dmc.output = dmc_after;
+        dmc_after = 0xFF;
+    }
+    /* the DMC's DAC level turns the triangle and noise down, and they do so to each other */
+    const uint32_t dl = lg.dmc.output & 0x7Fu;
+    const uint8_t nv = lg.noise.env.constant ? lg.noise.env.param : lg.noise.env.decay;
 
-    for (c = 0; c < 2; c++)
-        pv[c] = (lg.pulse[c].length && !lg.pulse[c].muted)
-            ? (lg.pulse[c].env.constant ? lg.pulse[c].env.param : lg.pulse[c].env.decay) : 0;
+    for (c = 0; c < 2; c++) {
+        static const uint8_t high[4] = { 1, 2, 4, 6 };   /* steps of 8 */
+        const uint8_t v = lg.pulse[c].env.constant ? lg.pulse[c].env.param : lg.pulse[c].env.decay;
+        pv[c] = (lg.pulse[c].length && !lg.pulse[c].muted) ? (uint8_t)((v * high[lg.pulse[c].duty & 3] + 4u) >> 3) : 0;
+    }
 
     for (c = 0; c < 2; c++) {
         const int on = lg.pulse[c].length && !lg.pulse[c].muted;
@@ -505,7 +529,7 @@ static void update(void)
             s_sa[c] = key;
         }
         if (on)
-            set_tl(c, tl_add(pulse_tl[v], pulse_pair_tl[(v & 15) * 16 + pv[c ^ 1]]));
+            set_tl(c, pulse_tl[(v & 15) * 16 + pv[c ^ 1]]);
     }
 
     {
@@ -515,19 +539,34 @@ static void update(void)
         static const uint8_t sets[SND_PULSE_SETS] = { 0, 0, 1, 2, 3, 3 };
         const uint8_t ps = pulse_set[p];
         const uint16_t set = sets[ps];
-        if (!tri_on)
-            set_tl(TRI, 0xFF);
-        if (s_sa[TRI] != set) {
+        /* The NES's triangle is not cut when it is silenced: it stops where it is, and the output's
+         * high pass lets that level go in a few ms. So here: the slowest pitch there is, and TL up
+         * by 3 dB a tick. After that it starts in the middle of its wave, without a step. */
+        if (!tri_on) {
+            if (tri_halt != 255) {
+                tri_halt = tri_halt < 88 ? (uint8_t)(tri_halt + 8) : 255;
+                set_pitch(TRI, 0x4000);
+                set_tl(TRI, tl_add(s_tl_tri, tri_halt));
+            }
+        } else if (tri_halt == 255) {
+            restart(TRI, SND_TRI + (uint32_t)set * (SND_WAVE_N * 2u), 0, SND_WAVE_N - 1, 0);
+            s_sa[TRI] = set;
+        }
+        if (tri_on && s_sa[TRI] != set) {
             slot_source(TRI, SND_TRI + (uint32_t)set * (SND_WAVE_N * 2u), 0, SND_WAVE_N - 1, 0, 1);
             s_sa[TRI] = set;
         }
-        set_pitch(TRI, oct_add(pulse_pitch[p], ps - 1 - set));
-        if (tri_on)
-            set_tl(TRI, tri_dmc_tl[dl]);
+        if (tri_on) {
+            /* (noise of volume v is worth 0.92 v DMC levels) */
+            const uint32_t with = dl + (lg.noise.length ? nv : 0u);
+            tri_halt = 0;
+            set_pitch(TRI, oct_add(pulse_pitch[p], ps - 1 - set));
+            s_tl_tri = tl_add(tri_tl[with >> 2], tri_low_tl[p >> 6]);
+            set_tl(TRI, s_tl_tri);
+        }
     }
 
     {
-        const uint8_t v = lg.noise.env.constant ? lg.noise.env.param : lg.noise.env.decay;
         const uint8_t i = noise_index(lg.noise.period);
         const uint16_t key = (uint16_t)((lg.noise.mode ? 3 : 0) + noise_zoh[i]);
         if (s_sa[NOISE] != key) {
@@ -543,7 +582,9 @@ static void update(void)
                 s_sa[NOISE] = key;
         }
         set_pitch(NOISE, noise_pitch[i]);
-        set_tl(NOISE, lg.noise.length ? tl_add(vol_tl[v], noise_dmc_tl[dl]) : 0xFF);
+        /* (21: the triangle's mean, in DMC levels) */
+        set_tl(NOISE, lg.noise.length ? tl_add(noise_vol_tl[nv & 15], (uint8_t)(noise_tl[(dl + 21u) >> 2] +
+                                                   noise_rate_tl[(lg.noise.mode ? 16 : 0) + i])) : 0xFF);
     }
 
     if (xkind == 1)
@@ -572,6 +613,11 @@ static void update(void)
             {
                 int s;
                 dmc_s = (uint8_t)(DMC + (((dmc_s - DMC) + 1) & (DMC_N - 1)));
+                /* The game stopped the sample before its end ($4015) and starts the next at once: the
+                 * NES has one DMC, so what was left of it is not heard. */
+                s = DMC + (((dmc_s - DMC) - 1) & (DMC_N - 1));
+                if (kon[s] && (int32_t)(dmc_data_end - now_abs) > 0)
+                    dmc_fade_out(s);
                 for (s = DMC; s < DMC_END; s++)
                     if (dmc_looping & (1u << (s - DMC))) {
                         if (kon[s])
@@ -597,6 +643,7 @@ static void update(void)
             dmc_on = 1;
             /* when it is over (NES time, at its starting rate, plus a
              * quarter for rate changes and playing speed) */
+            dmc_data_end = now_abs + (uint32_t)(n > 24u ? n - 24u : 0u) * dmc_cycles[lg.dmc.rate & 15];
             dmc_end = now_abs + (uint32_t)(n + (lg.dmc.loop ? 0u : SND_DMC_PAD)) * dmc_cycles[lg.dmc.rate & 15] * 5u / 4u;
         }
     }
@@ -648,6 +695,8 @@ void snd_logic_load(const apu_t *a)
     fd_mdl = 0xFFFF;
     fd_key = 0;
     dmc_on = 0;
+    dmc_after = 0xFF;
+    touched = 1;
     dmc_looping = 0;
     for (s = DMC; s < DMC_END; s++)
         dmc_fade[s - DMC] = 0;
@@ -672,6 +721,7 @@ void snd_logic_reset(void)
     fm_vib = 0;
     fm_mdl_adj = SND_FMADJ;
     pos8 = 0;
+    touched = 1;
     now_abs = 0;
     started = 0;
     dmc_on = 0;
@@ -679,6 +729,7 @@ void snd_logic_reset(void)
     for (s = DMC; s < DMC_END; s++)
         dmc_fade[s - DMC] = 0;
     dmc_s = DMC;
+    dmc_after = 0xFF;
     pcm_on = 0;
     pcm_level = 64;
 }
@@ -767,6 +818,38 @@ static int pcm_frame(const apu_log_t *log)
     return 1;
 }
 
+/* Can update() find anything to do? What it sends depends on the registers, on the frame
+ * counter's clocks, and on what goes on by itself: fades, a sample's end, and the chips with
+ * envelopes of their own. Most ticks have none of these. */
+static uint32_t seen_fc, seen_fc5;
+static int quiet(void)
+{
+    const uint32_t fc = lg.fc_next_at, fc5 = lg5.fc_next_at;
+    const int same = !touched && fc == seen_fc && fc5 == seen_fc5;
+    touched = 0;
+    seen_fc = fc;
+    seen_fc5 = fc5;
+    if (!same || xkind >= 3 || (tri_halt != 0 && tri_halt != 255) ||
+        (dmc_fade[0] | dmc_fade[1] | dmc_fade[2] | dmc_fade[3]))
+        return 0;
+    if (dmc_after != 0xFF && (!dmc_on || (int32_t)(dmc_data_end - now_abs) <= 0))
+        return 0;
+    return dmc_on ? lg.dmc.loop || (int32_t)(now_abs - dmc_end) <= 0 : !kon[dmc_s];
+}
+
+/* The APU's control logic, n cycles on. Between two clocks of the frame counter nothing in it
+ * changes that is used here (the DMC's own timing is not: the master starts the samples). */
+static inline void lg_run(uint32_t n)
+{
+    now_abs += n;
+    if (lg.fc_cycle + n < lg.fc_next_at)
+        lg.fc_cycle += n;
+    else
+        apu_run(&lg, n);
+    if (xkind == 2)
+        apu_run(&lg5, n);
+}
+
 /* Turn one frame's APU writes into SCSP register writes at out (3 words
  * each: time in NES cycles from the frame's start, register, value; at
  * most max). Returns how many. */
@@ -792,30 +875,27 @@ uint32_t snd_logic_frame(const apu_log_t *log, uint16_t *out, uint32_t max)
         while (ev < log->count && log->e[ev].t <= until) {
             const uint16_t t = log->e[ev].t;
             if (t > t_apu) {
-                apu_run(&lg, t - t_apu);
-                if (xkind == 2)
-                    apu_run(&lg5, t - t_apu);
-                now_abs += t - t_apu;
+                lg_run((uint32_t)(t - t_apu));
                 t_apu = t;
             }
             ev_abs = now_abs;
             apply(log->e[ev].reg, log->e[ev].val);
+            touched = 1;
             ev++;
         }
         if (until > t_apu) {
-            apu_run(&lg, until - t_apu);
-            if (xkind == 2)
-                apu_run(&lg5, until - t_apu);
-            now_abs += until - t_apu;
+            lg_run(until - t_apu);
             t_apu = (uint16_t)until;
         }
         if (pos >= cycles) {
             cur_t = (uint16_t)until;
-            update();
+            if (!quiet())
+                update();
             break;
         }
         cur_t = (uint16_t)pos;
-        update();
+        if (!quiet())
+            update();
         pos8 += LOGIC_TICK * CPS_8;
     }
     pos8 -= cycles << 8;
@@ -834,6 +914,7 @@ uint32_t snd_logic_frame(const apu_log_t *log, uint16_t *out, uint32_t max)
         fd_key = 0;
         s_sa[X0] = 0xFFFF;
         out_lost = 0;
+        touched = 1;
     }
     return out_n;
 }

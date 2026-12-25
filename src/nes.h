@@ -180,6 +180,7 @@ struct nes {
 
     /* lazy scanline state (see nes.c) */
     uint8_t   dac_writes;      /* $4011 writes (counter, for the frontend) */
+    uint16_t  dmc_cut;         /* bytes that a sample had left when $4015 stopped it (0: it was not) */
 
     uint32_t  frame;
     uint32_t  idle_skipped;    /* statistics: CPU cycles skipped in wait loops */

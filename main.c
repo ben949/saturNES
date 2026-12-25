@@ -24,7 +24,8 @@
  * channels on the sound chip's own voices (see snd/snd_shared.h). Neither
  * SH-2 computes any sound samples.
  *
- * Boot shows a game list read from GAMES.PAK on the disc (tools/mkpack.py).
+ * Boot shows a game list read from GAMES.PAK on the disc (tools/mkpack.py), with
+ * the folders of roms/.
  * Battery RAM is saved to the Saturn's internal backup memory (so saves also
  * show in the system's own save manager) when the game is left, if it changed.
  * The same for what a disk game wrote to its disk.
@@ -229,7 +230,6 @@ static uint8_t *_fds_diff;               /* what the game changed on its disk */
 #define FDS_RAW_BYTES   0x10000u
 #define FDS_PACK_BYTES  0x12400u         /* (state_pack: len + len / 8 + 8) */
 #define STATE_WORK      ((void *)LWRAM(0xD0000))
-#define MAX_GAMES       200
 #define MAX_SAVES       448       /* shown in the menu: all that fit in a SAROO's 8 MB */
 #define PAK_NAME        "GAMES.PAK"
 
@@ -983,6 +983,7 @@ static struct {
         uint8_t init_level, rate;     /* the tail's decay follows the rate */
         uint8_t loop;                 /* played as a loop: no filter */
         uint8_t prev;                 /* the DAC level before the start's $4011 write */
+        uint8_t mean;                 /* and its mean while it plays */
         uint8_t end;                  /* the level its last bit leaves the DAC at */
 } _dmc_cache[SND_DMC_SLOTS];
 static uint32_t _dmc_next_at = SND_DMC, _dmc_uses;
@@ -992,6 +993,12 @@ static uint32_t _dmc_next_at = SND_DMC, _dmc_uses;
  * of the sound (Esper Dream 2's drums: $4011 = $7F, then a sample). */
 static uint8_t _dmc_end_level;
 static uint8_t _dmc_dac_seen;
+/* the sample started last: where a $4015 write that cut it short left the level */
+static struct {
+        const uint8_t *page[18];
+        uint16_t pos, len;
+        uint8_t  level;
+} _dmc_last;
 static const uint16_t _dmc_cycles[16] = { SND_DMC_CYCLES };
 /* bytes one cached sample takes: 16-bit up to SND_DMC_16B samples, 8-bit
  * above that (same rule as the format the driver is told) */
@@ -1022,7 +1029,7 @@ static struct {
 /* One value through the output stage's high pass:
  * y = (y + x - last x) * ahp / 4096, towards zero: the decay must reach 0,
  * and a rounded small value would stick there for ever. (|y| stays under
- * 2 * 12288 and ahp under 4096, so t * 16 fits 32 bits and the SH-2, which
+ * 2 * 13153 and ahp under 4096, so t * 16 fits 32 bits and the SH-2, which
  * has no shift by 12, takes the upper half.) */
 #define _DMC_HP(x) do { \
                 const int32_t x_ = (x); \
@@ -1067,14 +1074,15 @@ static const int8_t _dmc_step[16][4] = {        /* levels after 1-4 bits: bytes 
 #define _B6(n) _B4(n), _B4((n) + 4), _B4((n) + 4), _B4((n) + 8)
 static const int8_t _dmc_byte[256] = { _B6(-16), _B6(-12), _B6(-12), _B6(-8) };
 
-/* The DAC level after the next `bytes` bytes (nothing written). */
-static __attribute__((noinline)) void
-_dmc_follow(uint32_t bytes)
+/* The DAC level after `bytes` bytes from pos on (nothing written); _dmc_mean: its mean. */
+static uint8_t _dmc_mean;
+static __attribute__((noinline)) uint8_t
+_dmc_follow(const uint8_t *const *page, uint32_t pos, uint32_t bytes, int level)
 {
-        int level = _dmc_job.level;
-        uint32_t pos = _dmc_job.pos;
+        const uint32_t all = bytes;
+        uint32_t sum = 0;
         while (bytes) {
-                const uint8_t *pg = _dmc_job.page[pos >> 8];
+                const uint8_t *pg = page[pos >> 8];
                 uint32_t n = 256u - (pos & 0xFFu);
                 if (n > bytes)
                         n = bytes;
@@ -1094,12 +1102,11 @@ _dmc_follow(uint32_t bytes)
                         else
                                 for (m = 1; m < 256; m <<= 1)
                                         _DMC_BIT(m);
+                        sum += (uint32_t)level;
                 } while (--n);
         }
-        _dmc_job.x = _dmc_dac[level];
-        _dmc_job.y = 0;
-        _dmc_job.level = (uint8_t)level;
-        _dmc_job.pos = (uint16_t)pos;
+        _dmc_mean = (uint8_t)(all ? sum / all : (uint32_t)level);
+        return (uint8_t)level;
 }
 
 /* wr = 0: only run the average */
@@ -1233,9 +1240,6 @@ _dmc_job_step(uint32_t bytes)
                 }
         }
         _dmc_job.on = 0;
-        _dmc_cache[_dmc_job.slot].end = _dmc_job.level;
-        if (!_dmc_cache[_dmc_job.slot].loop && _dmc_cache[_dmc_job.slot].used == _dmc_uses)
-                _dmc_end_level = _dmc_job.level;        /* (still the last one started) */
 }
 
 /* A DMC start, decoded later (_dmc_flush): the DMC reads its bytes through
@@ -1268,13 +1272,24 @@ _dmc_flush(nes_t *n)
 static void
 _on_dmc_start(nes_t *n)
 {
+        const bool jump = n->dac_writes != _dmc_dac_seen;       /* $4011 since the last start */
+
         _dmc_flush(n);
-        if (n->dac_writes != _dmc_dac_seen)
-                _dmc_job_step(0xFFFF);          /* (its end level is needed now) */
+        /* The DMC goes on from the level that the sample before left (nesdev wiki, APU DMC):
+         * at its end, or where $4015 cut it. (apu.dmc.output has the level at its end, unless
+         * the game wrote $4011 since.) */
+        if (n->dmc_cut) {
+                if (n->dmc_cut < _dmc_last.len)
+                        _dmc_end_level = _dmc_follow(_dmc_last.page, _dmc_last.pos,
+                                                     (uint32_t)_dmc_last.len - n->dmc_cut, _dmc_last.level);
+                if (!jump)
+                        n->apu.dmc.output = _dmc_end_level;
+                n->dmc_cut = 0;
+        }
         _dmc_req.addr = n->apu.dmc.addr;
         _dmc_req.len = n->apu.dmc.length;
         _dmc_req.level = (uint8_t)(n->apu.dmc.output & 0x7Fu);
-        _dmc_req.prev = (n->dac_writes != _dmc_dac_seen) ? _dmc_end_level : _dmc_req.level;
+        _dmc_req.prev = jump ? _dmc_end_level : _dmc_req.level;
         _dmc_dac_seen = n->dac_writes;
         _dmc_req.loop = (uint8_t)(n->apu.dmc.loop ? 1 : 0);
         if (_dmc_req.loop)
@@ -1291,8 +1306,10 @@ _dmc_decode(nes_t *n, const dmc_req_t *r)
         const uint16_t addr = r->addr, len = r->len;
         /* the DAC level the DMC held at the start. A later $4011 write moves
          * the real DAC mid-sample; this decode cannot follow that (it would
-         * need a write into the playing buffer), and SMB3 never writes $4011. */
+         * need a write into the playing buffer). */
         const uint8_t init_level = r->level;
+        const uint8_t *page[18];
+        int end, mean;
         const uint8_t *src = n->cpu.rmap[addr >> 8];
         const uint32_t samples = (uint32_t)len * 8;
         const int pcm8 = samples > SND_DMC_16B;
@@ -1300,9 +1317,16 @@ _dmc_decode(nes_t *n, const dmc_req_t *r)
         const uint32_t bytes = ((samples + hold) * (pcm8 ? 1u : 2u) + 1u) & ~1u;
         uint32_t k, i, at;
 
-        if (!src || !n->alog || n->alog->count + 4 > APU_LOG_MAX)
+        if (!src || !n->alog || n->alog->count + 6 > APU_LOG_MAX)
                 return;
         src += addr & 0xFF;
+        {
+                uint32_t a = addr & 0xFF00u;
+                for (i = 0; i < 18; i++) {
+                        page[i] = n->cpu.rmap[a >> 8];
+                        a = (a == 0xFF00u) ? 0x8000u : a + 0x100u;
+                }
+        }
         for (k = 0; k < SND_DMC_SLOTS; k++)
                 if (_dmc_cache[k].src == src && _dmc_cache[k].len == len &&
                     _dmc_cache[k].init_level == init_level &&
@@ -1310,6 +1334,15 @@ _dmc_decode(nes_t *n, const dmc_req_t *r)
                     _dmc_cache[k].loop == r->loop &&
                     _dmc_cache[k].rate == r->rate)
                         goto found;
+        /* From a level next to it (without a jump) it sounds the same: the curve is within
+         * 0.3 dB. Saves decoding a drum again for every level that a tune leaves. */
+        if (r->prev == init_level && !r->loop)
+                for (k = 0; k < SND_DMC_SLOTS; k++)
+                        if (_dmc_cache[k].src == src && _dmc_cache[k].len == len &&
+                            _dmc_cache[k].prev == _dmc_cache[k].init_level && !_dmc_cache[k].loop &&
+                            _dmc_cache[k].init_level + 4u >= init_level && init_level + 4u >= _dmc_cache[k].init_level &&
+                            _dmc_cache[k].rate == r->rate)
+                                goto found;
         _dmc_job_step(0xFFFF);          /* the one before, if not done yet */
         /* new: place after the last one (wrapping), dropping any it covers */
         at = _dmc_next_at;
@@ -1382,13 +1415,7 @@ _dmc_decode(nes_t *n, const dmc_req_t *r)
          * over them).
          * 16-bit for a short sample, 8-bit for a long one so that it stays
          * inside one 64 KB line of sound RAM. */
-        {
-                uint32_t a = addr & 0xFF00u;
-                for (i = 0; i < 18; i++) {
-                        _dmc_job.page[i] = n->cpu.rmap[a >> 8];
-                        a = (a == 0xFF00u) ? 0x8000u : a + 0x100u;
-                }
-        }
+        memcpy(_dmc_job.page, page, sizeof(_dmc_job.page));
         _dmc_job.on = 1;
         _dmc_job.slot = (uint8_t)k;
         _dmc_job.pcm8 = (uint8_t)pcm8;
@@ -1404,13 +1431,17 @@ _dmc_decode(nes_t *n, const dmc_req_t *r)
         if (r->loop) {
                 uint32_t warm = len;
                 if (warm > 256) {               /* only the level up to there */
-                        _dmc_follow(warm - 256u);
+                        _dmc_job.level = _dmc_follow(page, _dmc_job.pos, warm - 256u, init_level);
+                        _dmc_job.pos = (uint16_t)(_dmc_job.pos + warm - 256u);
+                        _dmc_job.x = _dmc_dac[_dmc_job.level];
                         warm = 256;
                 }
                 _dmc_decode_run(warm, 0);
                 _dmc_job.pos = (uint16_t)(addr & 0xFF);
                 _dmc_job.level = init_level;
         }
+        _dmc_cache[k].end = _dmc_follow(page, addr & 0xFFu, len, init_level);
+        _dmc_cache[k].mean = _dmc_mean;
         _dmc_cache[k].src = src;
         _dmc_cache[k].len = len;
         _dmc_cache[k].init_level = init_level;
@@ -1422,17 +1453,24 @@ _dmc_decode(nes_t *n, const dmc_req_t *r)
         _dmc_next_at = (at + bytes + 15) & ~15u;
 found:
         _dmc_cache[k].used = ++_dmc_uses;
-        /* (a one-shot still being decoded: at its end) */
-        if (r->loop)
-                _dmc_end_level = init_level;
-        else if (!_dmc_job.on || _dmc_job.slot != k)
-                _dmc_end_level = _dmc_cache[k].end;
+        /* the level it leaves behind */
+        end = r->loop ? init_level : init_level + _dmc_cache[k].end - _dmc_cache[k].init_level;
+        _dmc_end_level = (uint8_t)(end < 0 ? 0 : end > 127 ? 127 : end);
+        mean = init_level + _dmc_cache[k].mean - _dmc_cache[k].init_level;
+        if (n->dac_writes == _dmc_dac_seen)     /* (no $4011 write since the start) */
+                n->apu.dmc.output = _dmc_end_level;
+        memcpy(_dmc_last.page, page, sizeof(page));
+        _dmc_last.pos = (uint16_t)(addr & 0xFF);
+        _dmc_last.len = len;
+        _dmc_last.level = init_level;
         {
                 const uint16_t a16 = (uint16_t)(_dmc_cache[k].at >> 4);
                 /* bit 15 tells the driver the sample is 8-bit */
                 const uint16_t n16 = (uint16_t)(_dmc_cache[k].samples |
                         (_dmc_cache[k].samples > SND_DMC_16B ? 0x8000u : 0u));
-                const uint8_t v[4] = { (uint8_t)(a16 >> 8), (uint8_t)a16,
+                /* (first the levels for the mixer, SND_PSEUDO_LVL) */
+                const uint8_t v[6] = { (uint8_t)(mean < 0 ? 0 : mean > 127 ? 127 : mean),
+                                       _dmc_end_level, (uint8_t)(a16 >> 8), (uint8_t)a16,
                                        (uint8_t)(n16 >> 8), (uint8_t)n16 };
                 const uint16_t t = r->t;
                 uint32_t e = n->alog->count, j;
@@ -1440,11 +1478,11 @@ found:
                 while (e > 0 && n->alog->e[e - 1].t > t)
                         e--;
                 for (j = n->alog->count; j > e; j--)
-                        n->alog->e[j + 3] = n->alog->e[j - 1];
-                n->alog->count += 4;
-                for (i = 0; i < 4; i++) {
+                        n->alog->e[j + 5] = n->alog->e[j - 1];
+                n->alog->count += 6;
+                for (i = 0; i < 6; i++) {
                         n->alog->e[e + i].t = t;
-                        n->alog->e[e + i].reg = (uint8_t)(SND_PSEUDO_DMC + i);
+                        n->alog->e[e + i].reg = (uint8_t)(i < 2 ? SND_PSEUDO_LVL + i : SND_PSEUDO_DMC + i - 2);
                         n->alog->e[e + i].val = v[i];
                 }
         }
@@ -1502,20 +1540,36 @@ _on_frame(nes_t *n)
 
 typedef struct {
         char     name[48];
-        uint32_t offset, size, crc;
+        uint32_t offset, size, crc;       /* (offset: also what tells games apart, never 0) */
         char     save_name[12];
         char     state_name[12];          /* "NST..." */
-        uint8_t  has_save;
         uint8_t  fds;                     /* a Famicom Disk System disk (GAMES.PAK: kind 1) */
 } game_t;
 
-/* (low work RAM, after SAVE_WORK: high work RAM is full) */
-#define _games          ((game_t *)LWRAM(0xF6000))       /* to 0xFA4C0 */
-static const char *_game_names[MAX_GAMES];
-static int32_t _game_count;
+static game_t _game;                    /* the game that was chosen */
 static fad_t _pak_fad;
 static uint32_t _pak_size;
 static uint32_t _pak_bios;              /* the FDS BIOS in GAMES.PAK (0: none) */
+
+/* The list of games stays on the disc, so there may be any number of them: what is
+ * shown is read in parts of 8 KB (64 entries), and the last two are kept. (Two:
+ * the lines on the screen can be in two parts.) Low work RAM, after SAVE_WORK. */
+#define LIST_PARTS      ((uint8_t *)LWRAM(0xF6000))     /* to 0xFA000 */
+#define LIST_PART       0x2000u
+#define PAK_ENTRY       128u
+#define PAK_FOLDER      2u                              /* an entry's kind */
+#define ROOT_FOLDER     0xFFFFFFFFu
+static uint32_t _part_at[2] = { 1, 1 };  /* where in the pack (1: nothing) */
+static uint8_t _part_last;
+static bool _pak_error;                  /* a part could not be read: it is all 0 */
+
+static uint32_t _folder = ROOT_FOLDER;   /* the folder shown: its entry */
+static uint32_t _folder_first;           /* its first entry, and how many */
+static int32_t _folder_count;
+static int32_t _cursor;
+static char _folder_name[48];
+static uint32_t _root_count;
+static uint32_t _names_at, _names_count; /* the save names in the pack */
 /* (low work RAM: high work RAM is full; used at boot and on game load only) */
 #define _sector         ((uint8_t *)LWRAM(0xFE000))      /* CD sector, 2048 */
 
@@ -1628,45 +1682,132 @@ _pak_read(uint32_t offset, void *dst, uint32_t length)
         return _cd_read(_pak_fad + offset / 2048, dst, length);
 }
 
+/* The pack at that offset, from the parts in memory or from the disc. Valid up
+ * to the next multiple of 8 KB, and until two other parts were asked for. */
+static const uint8_t *
+_pak_at(uint32_t offset)
+{
+        const uint32_t at = offset & ~(LIST_PART - 1u);
+        uint32_t k = _part_last, len;
+        uint8_t *part;
+
+        if (_part_at[k] != at)
+                k ^= 1u;
+        part = LIST_PARTS + k * LIST_PART;
+        if (_part_at[k] != at) {
+                len = (at < _pak_size) ? _pak_size - at : 0;
+                if (len > LIST_PART)
+                        len = LIST_PART;
+                if (len == 0 || (_pak_read(at, part, len) != 0 && _pak_read(at, part, len) != 0)) {
+                        memset(part, 0, LIST_PART);
+                        _pak_error = true;
+                }
+                _part_at[k] = at;
+        }
+        _part_last = (uint8_t)k;
+        return part + (offset - at);
+}
+
+/* Was there an error? Then what is in memory is forgotten, and read again. */
+static bool
+_pak_failed(void)
+{
+        const bool e = _pak_error;
+
+        if (e)
+                _part_at[0] = _part_at[1] = 1;
+        _pak_error = false;
+        return e;
+}
+
+static const uint8_t *
+_pak_entry(uint32_t e)
+{
+        return _pak_at(2048u + e * PAK_ENTRY);
+}
+
+/* Line k of the folder shown (for ui_draw_menu) */
+static const char *
+_menu_item(int k, int *is_folder)
+{
+        const uint8_t *e = _pak_entry(_folder_first + (uint32_t)k);
+
+        *is_folder = _be32(e + 60) == PAK_FOLDER;
+        return (const char *)e;                 /* (mkpack.py: ends with a 0) */
+}
+
+/* Show that folder. false: it could not be read, nothing changed */
+static bool
+_folder_open(uint32_t folder)
+{
+        uint32_t first = 0, count = _root_count;
+        char name[48] = "";
+
+        if (folder != ROOT_FOLDER) {
+                const uint8_t *e = _pak_entry(folder);
+                memcpy(name, e, 47);
+                first = _be32(e + 48);
+                count = _be32(e + 52);
+        }
+        if (_pak_failed())
+                return false;
+        name[47] = 0;
+        memcpy(_folder_name, name, 48);
+        _folder = folder;
+        _folder_first = first;
+        _folder_count = (int32_t)count;
+        _cursor = 0;
+        return true;
+}
+
+/* Back to the folder that this one is in, with the cursor on this one */
+static bool
+_folder_up(void)
+{
+        const uint32_t was = _folder;
+        const uint32_t parent = _be32(_pak_entry(was) + 112);
+
+        if (_pak_failed() || !_folder_open(parent))
+                return false;
+        _cursor = (int32_t)(was - _folder_first);
+        return true;
+}
+
+static bool
+_game_get(uint32_t entry, game_t *g)
+{
+        const uint8_t *e = _pak_entry(entry);
+        char key[48];
+
+        if (_pak_failed())
+                return false;
+        memcpy(g->name, e, 47);
+        g->name[47] = 0;
+        g->offset = _be32(e + 48);
+        g->size = _be32(e + 52);
+        g->crc = _be32(e + 56);
+        g->fds = _be32(e + 60) == 1;
+        /* saves are named after the name older versions showed */
+        memcpy(key, e + 64, 47);
+        key[47] = 0;
+        save_file_name(g->save_name, key[0] ? key : g->name);
+        memcpy(g->state_name, g->save_name, 12);
+        memcpy(g->state_name, "NST", 3);
+        return true;
+}
+
 static void
 _read_game_list(void)
 {
-        uint32_t count, header, i;
-
-        _game_count = 0;
         if (!_find_pak())
                 return;
-
-        if (_pak_read(0, _sector, 2048) != 0 || memcmp(_sector, "NESPAK2", 8) != 0)
+        if (_pak_read(0, _sector, 2048) != 0 || memcmp(_sector, "NESPAK3", 8) != 0)
                 return;
-        count = _be32(_sector + 8);
         _pak_bios = _be32(_sector + 12);
-        if (count > MAX_GAMES)
-                count = MAX_GAMES;
-        header = 16 + 112 * count;
-
-        /* the index can span several sectors: read it into the ROM buffer */
-        if (_pak_read(0, ROM_BUFFER, header) != 0)
-                return;
-        for (i = 0; i < count; i++) {
-                const uint8_t *e = ROM_BUFFER + 16 + 112 * i;
-                char key[48];
-                game_t *g = &_games[i];
-                memcpy(g->name, e, 47);
-                g->name[47] = 0;
-                g->offset = _be32(e + 48);
-                g->size = _be32(e + 52);
-                g->crc = _be32(e + 56);
-                g->fds = _be32(e + 60) == 1;
-                /* saves are named after the name older versions showed */
-                memcpy(key, e + 64, 47);
-                key[47] = 0;
-                save_file_name(g->save_name, key[0] ? key : g->name);
-                memcpy(g->state_name, g->save_name, 12);
-                memcpy(g->state_name, "NST", 3);
-                _game_names[i] = g->name;
-        }
-        _game_count = (int32_t)count;
+        _root_count = _be32(_sector + 16);
+        _names_at = _be32(_sector + 20);
+        _names_count = _be32(_sector + 24);
+        (void)_folder_open(ROOT_FOLDER);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1699,7 +1840,7 @@ static int32_t _bup_n1;                               /* in the menu's list: tho
 /* battery RAM that could not be written when its game was left: there again if
  * that game is started next (some room made meanwhile) */
 #define _sram_kept  ((uint8_t *)LWRAM(0xD4000))
-static const void *_kept_game;
+static uint32_t _kept_game;                          /* (its offset in the pack; 0: none) */
 static const game_t *_save_game;
 
 /* a SAROO's save memory put right, before its functions use it (save.h) */
@@ -1940,9 +2081,27 @@ _save_write(const game_t *g, const uint8_t *ram, int thorough)
 
 /* Save states: kept in memory (until another game is started) and written
  * to backup memory by the slave, like battery saves. */
-static const void *_state_game;
+static struct {
+        uint32_t offset;                 /* the game (0: there is no state) */
+        uint8_t  fds;
+        char     name[12];               /* the state's file */
+} _state_of;
 static uint32_t _state_len, _state_packed;
 static uint32_t _fds_packed;             /* a disk's changes, packed: length in _st_pack */
+
+static bool
+_state_is(const game_t *g)
+{
+        return _state_of.offset == g->offset;
+}
+
+static void
+_state_set(const game_t *g)
+{
+        _state_of.offset = g->offset;
+        _state_of.fds = g->fds;
+        memcpy(_state_of.name, g->state_name, 12);
+}
 
 static bool
 _state_write_job(const game_t *g)
@@ -2350,19 +2509,31 @@ _saves_screen(void)
                 int32_t page;
 
                 if (reread) {           /* (with many saves that takes a while) */
-                        int32_t n = _bup_list(), i, g;
-                        for (i = 0; i < n; i++) {
+                        const int32_t n = _bup_list();
+                        int32_t i;
+                        uint32_t k;
+                        for (i = 0; i < n; i++)
                                 names[i] = NULL;
-                                for (g = 0; g < _game_count; g++) {
-                                        if (strncmp(_dir[i].filename, _games[g].save_name, 11) == 0)
-                                                names[i] = _games[g].name;
-                                        if (strncmp(_dir[i].filename, _games[g].state_name, 11) == 0) {
-                                                strncpy(other[i], _games[g].name, 26);
+                        /* the games' names, from the pack's list of save names */
+                        for (k = 0; n > 0 && k < _names_count; k++) {
+                                const char *const e = (const char *)_pak_at(_names_at + k * 64u);
+                                for (i = 0; i < n; i++) {
+                                        const char *const f = _dir[i].filename;
+                                        if (f[3] != e[0] || strncmp(f + 3, e, 8) != 0)
+                                                continue;
+                                        if (f[2] == 'T') {      /* "NST...": a state */
+                                                strncpy(other[i], e + 16, 26);
                                                 other[i][26] = 0;
                                                 strcat(other[i], " state");
-                                                names[i] = other[i];
+                                        } else {
+                                                strncpy(other[i], e + 16, 35);
+                                                other[i][35] = 0;
                                         }
+                                        names[i] = other[i];
                                 }
+                        }
+                        (void)_pak_failed();    /* (then some have their short name) */
+                        for (i = 0; i < n; i++) {
                                 if (names[i] == NULL) {
                                         memcpy(other[i], _dir[i].comment, 10);
                                         other[i][10] = 0;
@@ -2401,10 +2572,9 @@ _saves_screen(void)
                                 bup_delete(dev, _dir[s.cursor].filename);
                                 _bup_repair(dev);
                                 /* a deleted state is gone from memory too */
-                                if (_state_game != NULL &&
-                                    strncmp(_dir[s.cursor].filename,
-                                            ((const game_t *)_state_game)->state_name, 11) == 0)
-                                        _state_game = NULL;
+                                if (_state_of.offset != 0 &&
+                                    strncmp(_dir[s.cursor].filename, _state_of.name, 11) == 0)
+                                        _state_of.offset = 0;
                                 s.confirm = 0;
                                 redraw = reread = true;
                         } else if (press & (PERIPHERAL_DIGITAL_B | PERIPHERAL_DIGITAL_C)) {
@@ -2429,11 +2599,10 @@ _saves_screen(void)
         }
 }
 
-/* Game list. Returns the chosen game. */
-static int32_t
+/* Game list. Returns with the chosen game in _game. */
+static void
 _menu(const char *message)
 {
-        static int32_t cursor;
         ui_menu_t m;
         uint16_t before = 0xFFFF;
         uint32_t held = 0, page_held = 0;
@@ -2449,15 +2618,18 @@ _menu(const char *message)
                 int32_t page;
 
                 if (redraw) {
-                        m.names = _game_names;
-                        m.has_save = NULL;
-                        m.count = _game_count;
-                        m.cursor = cursor;
+                        m.item = _menu_item;
+                        m.folder = (_folder != ROOT_FOLDER) ? _folder_name : NULL;
+                        m.count = _folder_count;
+                        m.cursor = _cursor;
+                        m.kind = _folder_count
+                                ? (int)_be32(_pak_entry(_folder_first + (uint32_t)_cursor) + 60) : 0;
+                        m.hint = (m.kind == 1) ? "press X+Z to switch disks" : NULL;
                         m.message = message;
-                        m.hint = (_game_count && _games[cursor].fds)
-                                ? "press X+Z to switch disks" : NULL;
                         ui_target_t *t = _canvas_clear();
                         ui_draw_menu(t, &m);
+                        if (_pak_failed())      /* (the next press reads it again) */
+                                ui_text(t, 2, 25, "the disc could not be read");
                         _canvas_show();
                         redraw = false;
                 }
@@ -2468,21 +2640,43 @@ _menu(const char *message)
                 if (before == 0xFFFF)
                         press = 0;
                 mv = _menu_move(now, before == 0xFFFF ? now : before, &held);
-                page = _menu_page(now, before == 0xFFFF ? now : before, &page_held,
-                                  cursor, _game_count);
+                /* Up and down stay on the page and stop at its ends; only L and R
+                 * turn it, with the cursor on the same line if there is one. */
+                page = _cursor + UI_LIST_ROWS *
+                    _menu_dir(now, before == 0xFFFF ? now : before, &page_held,
+                              PERIPHERAL_DIGITAL_L, PERIPHERAL_DIGITAL_R);
+                if (page < 0 || page / UI_LIST_ROWS > (_folder_count - 1) / UI_LIST_ROWS)
+                        page = _cursor;
+                else if (page >= _folder_count)
+                        page = _folder_count - 1;
+                if (page == _cursor && mv) {
+                        const int32_t to = _cursor + mv;
+                        if (to >= 0 && to < _folder_count && to / UI_LIST_ROWS == _cursor / UI_LIST_ROWS)
+                                page = to;
+                }
                 before = now;
 
-                if (page != cursor) {
-                        cursor = page;
-                        message = NULL;
-                        redraw = true;
-                } else if (mv && _game_count) {
-                        cursor = (cursor + mv + _game_count) % _game_count;
+                if (page != _cursor) {
+                        _cursor = page;
                         message = NULL;
                         redraw = true;
                 }
-                if ((press & (PERIPHERAL_DIGITAL_A | PERIPHERAL_DIGITAL_START)) && _game_count)
-                        return cursor;
+                if ((press & (PERIPHERAL_DIGITAL_A | PERIPHERAL_DIGITAL_START)) && _folder_count) {
+                        const uint32_t e = _folder_first + (uint32_t)_cursor;
+                        int is_folder;
+                        bool ok;
+
+                        (void)_menu_item(_cursor, &is_folder);
+                        if (is_folder)
+                                ok = _folder_open(e);
+                        else if ((ok = _game_get(e, &_game)))
+                                return;
+                        message = ok ? NULL : "the disc could not be read";
+                        redraw = true;
+                } else if ((press & PERIPHERAL_DIGITAL_B) && _folder != ROOT_FOLDER) {
+                        message = _folder_up() ? NULL : "the disc could not be read";
+                        redraw = true;
+                }
                 if (press & PERIPHERAL_DIGITAL_C) {
                         _saves_screen();
                         message = NULL;
@@ -2653,8 +2847,8 @@ _load_game(const game_t *g)
         int r;
 
         /* (a disk game's state is where other games are loaded) */
-        if (_state_game != NULL && _state_game != g && ((const game_t *)_state_game)->fds)
-                _state_game = NULL;
+        if (_state_of.fds && !_state_is(g))
+                _state_of.offset = 0;
         _st_raw = STATE_RAW;
         _st_pack = STATE_PACK;
         _st_pack_max = STATE_PACK_MAX;
@@ -2672,8 +2866,8 @@ _load_game(const game_t *g)
         if (g->size < 16 || (padded > rom_max && !over))
                 return "too big";
         if (over) {
-                if (_state_game != g)
-                        _state_game = NULL;      /* (another game's state is there) */
+                if (!_state_is(g))
+                        _state_of.offset = 0;      /* (another game's state is there) */
                 _st_raw = STATE_RAW + 2048;
         }
         if (_pak_read(g->offset, rom_buf, padded) != 0)
@@ -2976,12 +3170,12 @@ _state_save(const game_t *g)
         _save_job_finish();
         len = nes_state_save(&_nes, _st_raw);
         if (len == 0) {
-                _state_game = NULL;
+                _state_of.offset = 0;
                 _msg("no state: too much on the disk");
                 return;
         }
         _state_len = len;
-        _state_game = g;
+        _state_set(g);
         _state_packed = state_pack(_st_raw, _state_len, _st_pack, STATE_WORK);
         _msg("state saved");
         if (_state_packed + 256 <= _st_pack_max && _bup_ok) {
@@ -3050,7 +3244,7 @@ _state_load(const game_t *g)
                 return;
         }
         _save_job_finish();
-        if (_state_game != g) {
+        if (!_state_is(g)) {
                 /* not saved since the game started: the one in backup memory */
                 bup_device_t dev;
                 uint32_t size, len = 0;
@@ -3063,10 +3257,10 @@ _state_load(const game_t *g)
                         return;
                 }
                 _state_len = len;
-                _state_game = g;
+                _state_set(g);
         }
         if (nes_state_load(&_nes, _st_raw, _state_len) != 0) {
-                _state_game = NULL;
+                _state_of.offset = 0;
                 _msg("saved state does not fit this version");
                 return;
         }
@@ -3142,7 +3336,7 @@ _run_game(const game_t *g)
                 save_index(_nes.prg, _nes.prg_size);
                 (void)_save_load(g, _nes.wram);
                 memcpy(_sram_saved, _nes.wram, SAVE_RAM_BYTES);
-                if (_kept_game == g)
+                if (_kept_game == g->offset)
                         memcpy(_nes.wram, _sram_kept, SAVE_RAM_BYTES);
         }
         _vjob = -1;
@@ -3183,8 +3377,8 @@ _run_game(const game_t *g)
         FRT_TCR = (uint8_t)((FRT_TCR & ~3) | 1);
         s_mark = _s_busy;
         _in_game = true;
-        if (_state_game != g)
-                _state_game = NULL;              /* (one game's state in memory) */
+        if (!_state_is(g))
+                _state_of.offset = 0;              /* (one game's state in memory) */
 #ifdef AUTOTEST
         _auto_phase_set(1);
 #endif
@@ -3321,11 +3515,11 @@ _run_game(const game_t *g)
         if (_nes.battery && memcmp(_nes.wram, _sram_saved, SAVE_RAM_BYTES) != 0) {
                 _show_status("saving", g->name);
                 if (_save_write(g, _nes.wram, 1)) {
-                        if (_kept_game == g)
-                                _kept_game = NULL;
+                        if (_kept_game == g->offset)
+                                _kept_game = 0;
                 } else {
                         memcpy(_sram_kept, _nes.wram, SAVE_RAM_BYTES);
-                        _kept_game = g;
+                        _kept_game = g->offset;
                         err = "NOT SAVED: make room, start it again";
                 }
         }
@@ -3370,12 +3564,12 @@ main(void)
 #endif
         video_set_wide(_settings.wide);
         _read_game_list();
-        if (_game_count == 0)
+        if (_folder_count == 0)
                 message = (_pak_fad == 0) ? "games.pak not found" : NULL;
 
         while (true) {
-                const int32_t g = _menu(message);
-                message = _run_game(&_games[g]);
+                _menu(message);
+                message = _run_game(&_game);
         }
 
         return 0;
