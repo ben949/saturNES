@@ -2141,6 +2141,8 @@ COLD_END
 
 
 
+static void line_again(nes_t *n);
+
 /* AxROM (7): its own write function (Battletoads writes it ~220 times a
  * frame), without mapper_write's two switches. Only what changed is done:
  * a PRG switch needs no PPU sync. */
@@ -2154,6 +2156,7 @@ static __attribute__((noinline)) void axrom_write(nes_t *n, uint16_t a, uint8_t 
     if (prev > 0xFF || (diff & 0x10)) {
         ppu_sync(n);
         ppu_set_mirroring(&n->ppu, (v & 0x10) ? PPU_MIRROR_SINGLE_B : PPU_MIRROR_SINGLE_A);
+        line_again(n);                       /* (early in a line: that line, too) */
     }
     if (prev > 0xFF || (diff & 7))
         map_prg32(n, v & 7);
@@ -2644,8 +2647,11 @@ static __attribute__((noinline)) void v_early(nes_t *n)
  * new table, so the line is recorded again with it (Fantasy Zone's status
  * bar: $2000 lands at dot 0-30 of the bar's first line in some frames and
  * at the end of the line before in others; recorded with the playfield's
- * table, the bar's first row flickered). */
-static __attribute__((noinline)) void ctrl_early(nes_t *n)
+ * table, the bar's first row flickered).
+ * The same for AxROM's switch to the other screen: Battletoads' "A Rare production"
+ * does it at dot 278-296 of line 151, and in one frame of four at dot 0-14 of line 152,
+ * which then showed a dash from the old screen. */
+static __attribute__((noinline)) void line_again(nes_t *n)
 {
     const uint32_t nb = n->next_boundary;
     if (nb - 1u >= 240u || !ppu_rendering(&n->ppu) || !n->ppu.snap)
@@ -2757,7 +2763,7 @@ static __attribute__((noinline)) void bus_write_low(nes_t *n, uint16_t a, uint8_
                 if ((a & 7) == 6 && !n->ppu.w)
                     v_early(n);              /* (v set: maybe early in a line) */
                 else if ((a & 7) == 0 && ((was ^ v) & 0x10))
-                    ctrl_early(n);           /* (background table: the same) */
+                    line_again(n);           /* (background table: the same) */
             } else if ((n->ppu.v & 0x6000u) || !n->tile_loop) {
                 fastw_arm(n, nb);            /* (tile loop: its first $2007 does it) */
             }
