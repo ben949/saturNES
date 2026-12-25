@@ -45,10 +45,10 @@
 
 
 #define SLOTS        6        /* building, 2 waiting, linked, pending, shown */
-/* Stretch to fill: the display runs with 640 dots a line, so that each NES pixel is 2 or
+/* Full width (the menu's "4:3"): the display runs with 640 dots a line, so that each NES pixel is 2 or
  * 3 dots wide (with 320 it was 1 or 2: one eye of a face twice as wide as the other).
  * NBG0 is zoomed by VDP2 (WIDE_STEP / 256 NES pixels a dot), and the sprites' rows are
- * stretched here at just the same dots. 4:3 has 320 dots, and none of this. */
+ * stretched here at just the same dots. "16:15" has 320 dots, and none of this. */
 #define WIDE_STEP    102u
 static int _wide;
 static int _hires;               /* the display is in the 640 mode */
@@ -149,7 +149,10 @@ static volatile int32_t _shown __uncached = -1;
  * are sometimes too long for that gets there less and less often (_early_need):
  * every change of the delay is a frame shown twice or not at all.
  * video_delay_min 1 (disk games): never 0, a field more of input lag, but then a
- * long frame is seldom late. */
+ * long frame is seldom late.
+ * video_low_lag 1 (setting "input delay: low"): no pacing. The delay is always 0, and a
+ * late frame is drawn by hand as well, as soon as it is there: never later than need be,
+ * but a long frame is seen as a stutter. */
 static volatile uint32_t _field __uncached;         /* vblanks counted here */
 static volatile int32_t _wait[4] __uncached;         /* built frames waiting */
 static volatile uint32_t _due[SLOTS] __uncached;    /* field to draw them from */
@@ -163,6 +166,7 @@ static volatile int32_t _by_hand __uncached; /* VDP1 was started by hand in this
 static volatile uint8_t _plock __uncached;
 volatile uint32_t video_late __uncached, video_skipped __uncached;
 volatile uint32_t video_delay_min __uncached;   /* set before video_game_begin */
+volatile uint32_t video_low_lag __uncached;     /* the same */
 #define DELAY_MIN    ((int32_t)video_delay_min)
 #define DELAY_START  1
 #define DELAY_MAX    2
@@ -587,7 +591,7 @@ video_game_begin(void)
         _res_set(_wide);
         for (c = 0; c < TEXT_COLS; c++)
                 _text_column(c, (!_wide && (c < 4 || c >= 36)) ? 1 : ' ');
-        /* NBG0 X coordinate increment: 1.0 in 4:3 */
+        /* NBG0 X coordinate increment: 1.0 if not stretched */
         VDP2_REG16(0x078) = _wide ? 0 : 1;           /* ZMXIN0 */
         VDP2_REG16(0x07A) = _wide ? WIDE_STEP << 8 : 0;      /* ZMXDN0 */
         /* window 0: NES x 0-7 at full width. Inside it NBG0 and sprites can be hidden. */
@@ -612,7 +616,7 @@ video_game_begin(void)
         _buf_slot = -1;
         _linked = _drawn = _pending = _shown = -1;
         _wait_n = 0;
-        _delay = DELAY_START;           /* (the start is the heaviest part of most games) */
+        _delay = video_low_lag ? 0 : DELAY_START;   /* (the start is the heaviest part of most games) */
         _early_run = 0;
         _early_need = EARLY_RUN;
         _steady = _in_row = _at_zero = 0;
@@ -1749,12 +1753,30 @@ video_publish_at(uint32_t field)
          * that would else be late. With time for that a field early, it could
          * have done with a shorter delay. */
         k = (int32_t)(field + (uint32_t)_delay - f0);
-        if (k == 0 || (k == 1 && _delay > DELAY_MIN))
+        if (video_low_lag)
+                now = k <= 0 && _time_to_draw(b);
+        else if (k == 0 || (k == 1 && _delay > DELAY_MIN))
                 now = _wait_n == 0 && _time_to_draw(b);
         _lock();
         if (_field != f0)                            /* (a vblank has passed meanwhile) */
                 now = 0;
         k = (int32_t)(field + (uint32_t)_delay - _field);
+        if (video_low_lag) {
+                if (k < 0 || (k == 0 && !now))
+                        video_late = video_late + 1;
+                _due[b] = field;
+                if (now) {                   /* (older ones still waiting: too late for them) */
+                        video_skipped = video_skipped + (uint32_t)_wait_n;
+                        _wait_n = 0;
+                        _draw_now(b);
+                } else {
+                        _wait[_wait_n] = b;
+                        _wait_n = _wait_n + 1;
+                }
+                _building = -1;
+                _unlock();
+                return;
+        }
         if (k < 0 || (k == 0 && !now)) {
                 if (_delay == 0) {
                         /* One long frame (a screen that loads) is shown late and the

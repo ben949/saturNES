@@ -29,6 +29,15 @@ DISCLAIMER: This emulator has not been thorougly tested even on hardware, and em
 
 In the game list, A opens a folder or starts a game, B goes back to the folder before, up and down choose a game on the page, L and R turn the page, C opens the saves and X, Y or Z opens the settings. In the list of saves L and R move a page up or down too.
 
+## Settings
+
+Press X, Y or Z in the game list. Settings are kept with the saves, and count from the next game you start.
+
+| Setting | Values |
+|---|---|
+| screen | **4:3** (default): the picture fills the screen, as on a TV. **16:15**: pixel perfect, every NES pixel is one Saturn pixel, with borders left and right |
+| input delay | **normal** (default): frames are shown at an even pace, which can cost a frame or two of delay in heavy games and disk games. **low**: every frame is shown as soon as it is ready. Heavy games stutter more |
+
 ## Saving: leave the game before you switch off!
 
 **In-game saves are only written to the Saturn when you leave the game**, with A + B + C + Start. The Reset button saves too, and then restarts the console. If you switch the console off while a game is running, everything you saved in that game since you started it is lost.

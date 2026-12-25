@@ -2295,7 +2295,8 @@ _saves_screen(void);
 #define SETTINGS_BYTES  64
 
 static struct {
-        uint8_t wide;                    /* picture stretched to the full 4:3 width */
+        uint8_t wide;                    /* 1 "4:3": stretched to the full width; 0 "16:15": square pixels */
+        uint8_t low_lag;                 /* input delay: 0 normal (even pacing), 1 low (video_low_lag) */
         uint8_t small_pool;              /* fewer tile pages, more code space (test) */
         uint8_t moved;                   /* the saves of the internal memory are here too */
 } _settings;
@@ -2308,14 +2309,21 @@ _settings_load(void)
         bup_device_t dev;
         uint32_t len;
 
+        _settings.wide = 1;
+        _settings.low_lag = 0;
         _settings.small_pool = 1;
         if (!_bup_where(SETTINGS_FILE, &dev, &len) || len != SETTINGS_BYTES ||
             bup_read(dev, SETTINGS_FILE, b) != BUP_OK)
                 return;
         if (memcmp(b, "SNSET1", 6) != 0 && memcmp(b, "SNSET2", 6) != 0 &&
-            memcmp(b, "SNSET3", 6) != 0)
+            memcmp(b, "SNSET3", 6) != 0 && memcmp(b, "SNSET4", 6) != 0)
                 return;
-        _settings.wide = b[6] & 1;
+        /* Until SNSET3 "not stretched" was the default, and such a file was also written
+         * without the player's choice (_bup_move): the new default holds for those. */
+        if (b[5] == '4') {
+                _settings.wide = b[6] & 1;
+                _settings.low_lag = b[10] & 1;
+        }
         _settings.moved = b[9] & 1;             /* (0 in files from before that) */
         _settings.small_pool = 1;               /* (no longer a setting) */
 }
@@ -2331,11 +2339,12 @@ _settings_save(void)
         if (!_bup_ok)
                 return false;
         memset(_packed, 0, SETTINGS_BYTES);
-        memcpy(_packed, "SNSET3", 6);
+        memcpy(_packed, "SNSET4", 6);
         _packed[6] = _settings.wide;
         _packed[7] = 1;
         _packed[8] = _settings.small_pool;
         _packed[9] = _settings.moved;
+        _packed[10] = _settings.low_lag;
         memset(&d, 0, sizeof(d));
         strncpy(d.filename, SETTINGS_FILE, 11);
         memcpy(d.comment, "saturNES", 8);
@@ -2404,25 +2413,29 @@ _bup_move(void)
 static uint8_t *
 _setting(int k)
 {
-        (void)k;
-        return &_settings.wide;
+        return k == 0 ? &_settings.wide : &_settings.low_lag;
 }
 
 static void
 _settings_screen(void)
 {
-        static const char *const label[1] = {
-                "screen"
+        static const char *const label[2] = {
+                "screen", "input delay"
         };
-        static const char *const value[1][3] = {
-                { "4:3", "stretch to fill", "" },
+        static const char *const value[2][2] = {
+                { "16:15", "4:3" },
+                { "normal", "low" },
         };
-        static const uint8_t nvals[1] = { 2 };
+        static const uint8_t nvals[2] = { 2, 2 };
+        static const char *const help[2][2] = {
+                { "", "fills the screen" },
+                { "steady picture", "less delay, may stutter" },
+        };
         uint16_t before = 0xFFFF;
         uint32_t held = 0;
         bool redraw = true, changed = false;
         const char *message = NULL;
-        const int count = 1;
+        const int count = 2;
         int cursor = 0, k;
 
         while (true) {
@@ -2439,6 +2452,7 @@ _settings_screen(void)
                                 ui_text(t, 18, 4 + k * 2, value[k][*_setting(k)]);
                                 ui_text(t, 18 + (int)strlen(value[k][*_setting(k)]) + 1, 4 + k * 2, ">");
                         }
+                        ui_text(t, 4, 9, help[cursor][*_setting(cursor)]);
                         if (message)
                                 ui_text(t, 2, 25, message);
                         ui_text(t, 2, 27, "b back");
@@ -3373,6 +3387,7 @@ _run_game(const game_t *g)
 
         /* Always keep NES RAM in work ram and preserve the full SH-2 cache. */
         video_delay_min = g->fds ? 1 : 0;        /* (new code to translate makes more long frames) */
+        video_low_lag = _settings.low_lag;
         video_game_begin();
         FRT_TCR = (uint8_t)((FRT_TCR & ~3) | 1);
         s_mark = _s_busy;
@@ -3435,9 +3450,10 @@ _run_game(const game_t *g)
                                 /* A frame made up for puts all later ones a field
                                  * ahead of the display, and so on the screen a field
                                  * later than need be: after half a second of that,
-                                 * back to this field (one frame is not shown). */
+                                 * back to this field (one frame is not shown).
+                                 * With low input delay: at once. */
                                 ahead = ((int32_t)(_frame_field - now) > 0) ? ahead + 1 : 0;
-                                if (ahead > 30) {
+                                if (ahead > (_settings.low_lag ? 0 : 30)) {
                                         _frame_field = now;
                                         ahead = 0;
                                 }

@@ -29,7 +29,7 @@ void video_text_clear(int row, int col, int n);
 #define VIDEO_LW            0x002D6000UL
 #define VIDEO_LW_PALS(k)    ((ppu_pals_t *)(VIDEO_LW + 0x900UL + (uint32_t)(k) * 0x100UL))
 
-/* Full width (the NES picture stretched across the 4:3 screen) or not;
+/* The menu's "4:3" (the NES picture stretched across the whole screen) or "16:15" (not);
  * taken up at the next video_game_begin. */
 void video_set_wide(int on);
 
@@ -48,6 +48,7 @@ uint32_t video_field(void);
 int video_delay(void);                  /* fields from frame start to drawing (0: on screen at the next vblank) */
 extern volatile uint32_t video_late, video_skipped;   /* (stats) */
 extern volatile uint32_t video_delay_min;   /* 1: show every frame a field later than it could be (steadier) */
+extern volatile uint32_t video_low_lag;     /* 1: show every frame as soon as it can be, evenly or not */
 
 /* Master, VBLANK-IN interrupt. */
 void video_vblank(void);
