@@ -403,7 +403,6 @@ static inline uint8_t op_isb(cpu6502_t *c, uint8_t m) { m++; op_sbc(c, m); retur
 static inline uint8_t op_inc(cpu6502_t *c, uint8_t m) { m++; SET_NZ(m); return m; }
 static inline uint8_t op_dec(cpu6502_t *c, uint8_t m) { m--; SET_NZ(m); return m; }
 
-
 static int cpu_step_op(cpu6502_t *c)
 {
     int extra = 0;
@@ -412,9 +411,6 @@ static int cpu_step_op(cpu6502_t *c)
     uint8_t m;
 
     op = rd_pc(c);
-#ifdef OPCOUNT
-    { extern unsigned long g_opcount[256]; g_opcount[op]++; }
-#endif
 
     switch (op) {
     /* ---- Loads ---- */

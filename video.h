@@ -37,21 +37,22 @@ void video_set_wide(int on);
 void video_game_begin(void);
 void video_game_end(void);
 
-/* Drawing CPU: turn one snapshot into VDP data. video_slot_wait() must
- * return true first (no frame waiting to be shown). */
+/* Drawing CPU: turn one snapshot into VDP data. video_slot_free() must
+ * return true first. */
 int  video_slot_free(void);
 void video_build(const ppu_frame_t *f);
-/* Publish the frame whose emulation started in `field`
- * (video_field() then): shown at an even pace. */
+/* Publish the frame whose emulation started in `field` (video_field() then). */
 void video_publish_at(uint32_t field);
 uint32_t video_field(void);
-int video_delay(void);                  /* fields from frame start to drawing (0: on screen at the next vblank) */
+int video_delay(void);                  /* 0: a frame is shown at the first vblank after it started; 1: at the second */
 extern volatile uint32_t video_late, video_skipped;   /* (stats) */
-extern volatile uint32_t video_delay_min;   /* 1: show every frame a field later than it could be (steadier) */
-extern volatile uint32_t video_low_lag;     /* 1: show every frame as soon as it can be, evenly or not */
 
 /* Master, VBLANK-IN interrupt. */
 void video_vblank(void);
+/* Both by the master's timer, once a field: some 14 lines into the vblank, and
+ * two lines after it (0: it still lasts, call again soon). */
+void video_vblank_end(void);
+int  video_draw_next(void);
 /* crash report: lock given up in the vblank, frames with no slot; the back screen colour */
 extern volatile uint32_t video_lock_lost, video_no_slot;
 void video_alarm(uint16_t rgb);

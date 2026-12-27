@@ -3,7 +3,7 @@
  *
  * Timing: NTSC, 262 lines x 341 PPU dots, 3 dots per CPU cycle.
  * The CPU runs in slices between PPU events (start of line, sprite 0 hit,
- * vblank set/clear), and each visible line is rendered at its start.
+ * vblank set/clear), and each visible line's state is recorded at its start.
  */
 #include "nes.h"
 
@@ -89,6 +89,28 @@ static inline const uint8_t *prg8_at(const nes_t *n, uint32_t b)
     return n->prg + b * 0x2000u;
 }
 
+/* rmap entries [to, end) = the pages up to `b`, from the end down: a store and
+ * an addition each (HIDE: GCC would work each address out from a constant in
+ * memory instead). A multiple of 8 entries. */
+static inline void map_down(uint8_t **end, uint8_t **to, const uint8_t *last)
+{
+#ifdef __sh__
+#define HIDE(x) __asm__("" : "+r"(x))
+#else
+#define HIDE(x) (void)0
+#endif
+#define MAP1 *--m = b; b += step; HIDE(b);
+    uint8_t **m = end, *b = (uint8_t *)last;
+    int32_t step = -0x100;
+    HIDE(step);
+    do {
+        MAP1 MAP1 MAP1 MAP1 MAP1 MAP1 MAP1 MAP1
+        HIDE(m);
+    } while (m != to);
+#undef MAP1
+#undef HIDE
+}
+
 static void map_prg16(nes_t *n, int half, uint32_t bank)
 {
     const uint32_t b8 = (bank & n->prg16_mask) * 2u;
@@ -99,25 +121,7 @@ static void map_prg16(nes_t *n, int half, uint32_t bank)
     const int was_joined = n->cpu.rmap[0xC0] == n->cpu.rmap[0xBF] + 256;
     if (map[0] == base)
         return;                              /* already mapped */
-    {
-        /* From the end down, a store and an addition each (HIDE: GCC would work
-         * each address out from a constant in memory instead) */
-#ifdef __sh__
-#define HIDE(x) __asm__("" : "+r"(x))
-#else
-#define HIDE(x) (void)0
-#endif
-#define MAP1 *--m = b; b += step; HIDE(b);
-        uint8_t **m = map + 64, *b = (uint8_t *)base + 0x3F00;
-        int32_t step = -0x100;
-        HIDE(step);
-        do {
-            MAP1 MAP1 MAP1 MAP1 MAP1 MAP1 MAP1 MAP1
-            HIDE(m);
-        } while (m != map);
-#undef MAP1
-#undef HIDE
-    }
+    map_down(map + 64, map, base + 0x3F00);
     /* Code regions of the SH-2 core for $8000-$FFFF: one when the two
      * halves are contiguous in host memory, else one per half. (Cheaper
      * than a full rebuild: games switch banks often.) */
@@ -221,67 +225,9 @@ static void prg_regions8(nes_t *n, int changed)
 }
 
 /* Map 8 KB PRG bank `bank` at $8000 + slot * $2000 (call prg_regions8 after). */
-/* Copy n bytes (a multiple of 16, both 4-byte aligned). */
-static void copy_words(void *dst, const void *src, uint32_t n)
-{
-    uint32_t *d = dst;
-    const uint32_t *q = src;
-    for (n >>= 4; n; n--, d += 4, q += 4) {
-        d[0] = q[0];
-        d[1] = q[1];
-        d[2] = q[2];
-        d[3] = q[3];
-    }
-}
-
-static __attribute__((noinline)) const uint8_t *prg8_ptr(nes_t *n, uint32_t bank)
-{
-    int32_t s;
-    uint32_t i, best = 0;
-    uint8_t *at;
-    if (!n->bank_buf)
-        return prg8_at(n, bank);
-    s = n->bank_slot_of[bank & 63];
-    if (s >= 0) {
-        n->slot_used[s] = ++n->bank_tick;
-        return n->bank_buf + (uint32_t)s * 0x2000u;
-    }
-    /* a free slot, or the one mapped least recently that is not mapped now */
-    for (i = 0, s = -1; i < n->bank_slots; i++) {
-        uint8_t *p = n->bank_buf + i * 0x2000u;
-        int k, mapped = 0;
-        if (n->slot_bank[i] == 0xFF) {
-            s = (int32_t)i;
-            break;
-        }
-        for (k = 0; k < 4; k++)
-            if (n->cpu.rmap[0x80 + k * 32] == p)
-                mapped = 1;
-        if (!mapped && (s < 0 || n->slot_used[i] < best)) {
-            s = (int32_t)i;
-            best = n->slot_used[i];
-        }
-    }
-    at = n->bank_buf + (uint32_t)s * 0x2000u;
-    if (n->slot_bank[s] != 0xFF) {
-        n->bank_slot_of[n->slot_bank[s]] = -1;
-#ifdef __sh__
-        /* forget only blocks translated from the evicted 8 KB slot */
-        cpu_sh2_jit_forget(at, at + 0x2000u);
-#endif
-    }
-    copy_words(at, n->prg + bank * 0x2000u, 0x2000);
-    n->slot_bank[s] = (uint8_t)bank;
-    n->bank_slot_of[bank & 63] = (int8_t)s;
-    n->slot_used[s] = ++n->bank_tick;
-    return at;
-}
-
 static int map_prg8(nes_t *n, int slot, uint32_t bank)
 {
-    /* (the bank cache out of line: no big prologue on every switch) */
-    const uint8_t *base = n->bank_buf ? prg8_ptr(n, bank & n->prg8_mask)
-                                      : prg8_at(n, bank & n->prg8_mask);
+    const uint8_t *base = prg8_at(n, bank & n->prg8_mask);
     uint8_t **map = &n->cpu.rmap[0x80 + slot * 32];
     int p;
     if (map[0] == base)
@@ -471,9 +417,6 @@ static void mmc3_catch_up(nes_t *n)
     }
     n->mmc3.counter = c;
     if (irq && n->mmc3.enabled) {
-#ifdef MMC3_TRACE
-        { extern void mmc3_trace(nes_t *, uint16_t, uint8_t); mmc3_trace(n, 0xFFFF, c); }
-#endif
         cpu_set_irq(&n->cpu, MAPPER_IRQ_SOURCE, 1);
     }
 }
@@ -484,9 +427,6 @@ static void mmc3_catch_up(nes_t *n)
 static void mmc3_irq_write(nes_t *n, uint32_t reg, uint8_t v)
 {
     mmc3_catch_up(n);                        /* clocks so far used the old values */
-#ifdef MMC3_TRACE
-    { extern void mmc3_trace(nes_t *, uint16_t, uint8_t); mmc3_trace(n, (uint16_t)(0xC000 + reg), v); }
-#endif
     switch (reg) {
     case 0: n->mmc3.latch = v; break;
     case 1: n->mmc3.counter = 0; n->mmc3.reload = 1; break;
@@ -504,9 +444,6 @@ static void mmc3_irq_write(nes_t *n, uint32_t reg, uint8_t v)
         if (n->mapper_irq_at != was && (int32_t)(n->mapper_irq_at - was) < 0)
             n->cpu.sh2_loop = 2;
     }
-#ifdef MMC3_TRACE
-    { extern void mmc3_trace(nes_t *, uint16_t, uint8_t); mmc3_trace(n, 0xEEEE, n->mmc3.next); }
-#endif
 }
 
 static void mmc3_write(nes_t *n, uint16_t a, uint8_t v)
@@ -667,7 +604,6 @@ static void mmc1_write(nes_t *n, uint16_t a, uint8_t v)
         mmc1_apply(n, what);
     }
 }
-
 
 /* ---- Sunsoft FME-7 (mapper 69) ---- */
 
@@ -1827,7 +1763,7 @@ static __attribute__((noinline)) void mmc2_scan(nes_t *n, uint32_t line, int had
 }
 
 /* (before ppu_begin_line: the results go to n->m2fe / m2mset; the banks
- * change after it, mmc2_line_end)
+ * change after it)
  * A line's result follows from its row of tiles, the latch and the scroll it
  * starts with, and (the row's last line) the next row: kept for each row
  * (m2row), so a picture that stands still is not read again. Only MMC2's
@@ -1931,13 +1867,8 @@ static void map_prg32(nes_t *n, uint32_t bank)
     int p;
     if (map[0] == base0 && map[64] == base1)
         return;
-    for (p = 0; p < 64; p += 2) {
-        uint8_t *a = (uint8_t *)base0 + (p << 8), *b = (uint8_t *)base1 + (p << 8);
-        map[p] = a;
-        map[p + 1] = a + 0x100;
-        map[64 + p] = b;
-        map[64 + p + 1] = b + 0x100;
-    }
+    map_down(map + 128, map + 64, base1 + 0x3F00);
+    map_down(map + 64, map, base0 + 0x3F00);
     {
         uint16_t *t = n->cpu.region_tab;
         const int joined = base1 == base0 + 0x4000;
@@ -2139,8 +2070,6 @@ static void mapper_init(nes_t *n)
 }
 COLD_END
 
-
-
 static void line_again(nes_t *n);
 
 /* AxROM (7): its own write function (Battletoads writes it ~220 times a
@@ -2329,6 +2258,12 @@ static __attribute__((noinline)) void mapper_write(nes_t *n, uint16_t a, uint8_t
 /* ------------------------------------------------------------------------ */
 /* Bus callbacks (only for pages that are not direct-mapped)                */
 
+#ifdef __sh__
+/* the SH-2 core reads and strobes the controllers itself (_cpu_sh2_rp0, _wp) */
+typedef char pad_chk[(offsetof(nes_t, pad_shift) == offsetof(nes_t, pad) + 2 &&
+                      offsetof(nes_t, pad_strobe) == offsetof(nes_t, pad) + 4 &&
+                      offsetof(nes_t, mic) == offsetof(nes_t, pad) + 5) ? 1 : -1];
+#endif
 static uint8_t pad_read(nes_t *n, int port)
 {
     uint8_t r;
@@ -2548,13 +2483,8 @@ static void bus_write(void *ctx, uint16_t a, uint8_t v)
         bus_write_low(n, a, v);
     else if (r == 2u)
         write_2007(n, a, v);
-#ifndef PPU_TRACE
     else
         nes_scroll_write(n, r + 5u, v);
-#else
-    else
-        bus_write_low(n, a, v);
-#endif
 }
 
 /* The PPU increments v's fine Y at dot 256 of a visible line and copies t's
@@ -2691,12 +2621,6 @@ static __attribute__((noinline)) void line_again(nes_t *n)
  * The SH-2 core calls it too ($2005/$2006 from translated code while the PPU
  * is drawing), without .Lsw_full's checks after a write: it must not change
  * the memory map, raise an interrupt, or add CPU cycles. */
-#ifdef PPU_TRACE
-void nes_scroll_write(nes_t *n, uint32_t r, uint8_t v)
-{
-    bus_write_low(n, (uint16_t)(0x2000u + r), v);
-}
-#else
 __attribute__((noinline)) void nes_scroll_write(nes_t *n, uint32_t r, uint8_t v)
 {
     ppu_t *const p = &n->ppu;
@@ -2735,7 +2659,6 @@ __attribute__((noinline)) void nes_scroll_write(nes_t *n, uint32_t r, uint8_t v)
             fastw_arm(n, nb);
     }
 }
-#endif
 
 static __attribute__((noinline)) void bus_write_low(nes_t *n, uint16_t a, uint8_t v)
 {
@@ -2878,7 +2801,6 @@ int nes_load(nes_t *n, const uint8_t *rom, uint32_t size, ppu_page_t *pool, int3
     /* CPU memory map: RAM and save RAM are direct; PRG pages are set by the
      * mapper; everything else goes through the callbacks. */
     n->ram_p = n->ram;
-    n->bank_buf = 0;
     n->pin_buf = 0;
     n->pin_count = 0;
     for (p = 0; p < 0x20; p++)
@@ -2929,14 +2851,12 @@ int nes_load(nes_t *n, const uint8_t *rom, uint32_t size, ppu_page_t *pool, int3
     /* ... and MMC1's writes that only shift a bit in, or change the PRG bank */
     cpu_sh2_m1 = (mapper == 1 && n->sub_mapper != 5) ? &n->mmc1.shift : 0;
     m1_nes = n;
+    cpu_sh2_same81 = mapper == 4;            /* (118 sets its nametables there) */
+    cpu_sh2_pads = n->pad;
 #endif
     n->chr_outer = 0;
     n->huang8k = mapper == 116 && n->sub_mapper == 2;
-#ifdef NO_M2
-    n->latch_chr = 0;
-#else
     n->latch_chr = mapper == 9 || mapper == 10;
-#endif
     if (mapper == 87 || mapper == 140 || mapper == 184 || (mapper == 16 && n->sub_mapper != 5))
         for (p = 0x60; p < 0x80; p++)        /* registers, no RAM */
             n->cpu.wmap[p] = 0;
@@ -2967,47 +2887,6 @@ int nes_load(nes_t *n, const uint8_t *rom, uint32_t size, ppu_page_t *pool, int3
     return 0;
 }
 COLD_END
-
-/* Use the 2 KB at `mem` as the CPU's RAM from now on (contents moved). */
-void nes_relocate_ram(nes_t *n, uint8_t *mem)
-{
-    int p;
-    if (mem == n->ram_p)
-        return;
-    {
-        uint32_t i;                          /* (bytes: ram need not be aligned) */
-        for (i = 0; i < 0x800; i++)
-            mem[i] = n->ram_p[i];
-    }
-    n->ram_p = mem;
-    for (p = 0; p < 0x20; p++)
-        n->cpu.rmap[p] = n->cpu.wmap[p] = mem + ((p & 7) << 8);
-    cpu_map_changed(&n->cpu);
-    n->cpu.sh2_lim = 0;
-}
-
-/* Keep up to `slots` 8 KB PRG banks (MMC3 games) in `buf` (fast memory),
- * copied in when first mapped, the least recently mapped making room. */
-void nes_bank_cache(nes_t *n, uint8_t *buf, uint32_t slots)
-{
-    uint32_t i;
-    if (slots > 32)
-        slots = 32;
-    n->bank_buf = (n->mapper == 4 && slots >= 4) ? buf : 0;
-    n->bank_slots = slots;
-    n->bank_tick = 0;
-    for (i = 0; i < 64; i++)
-        n->bank_slot_of[i] = -1;
-    for (i = 0; i < 32; i++) {
-        n->slot_bank[i] = 0xFF;
-        n->slot_used[i] = 0;
-    }
-#ifdef __sh__
-    cpu_sh2_jit_rom2(n->bank_buf, n->bank_buf ? slots * 0x2000u : 0);
-#endif
-    if (n->bank_buf)
-        mapper_init(n);                      /* map through the cache */
-}
 
 /* Is the end of the PRG worth pinning? Not on boards that switch all 32 KB
  * at once: nothing is fixed there, and pinning half of the last bank splits
@@ -3229,14 +3108,14 @@ static int idle_loop_static(nes_t *n, uint16_t pc, int *reads_ppu)
     return 0;
 }
 
-/* k rounds of a loop that counts RAM byte z down, but none in which it gets to
- * 0: returns how many, and counts them */
-static uint32_t idle_dec_skip(nes_t *n, uint32_t z, uint32_t k)
+/* k rounds of a loop that counts RAM byte z down by d, but none in which it
+ * gets to 0: returns how many, and counts them */
+static uint32_t idle_dec_skip(nes_t *n, uint32_t z, uint32_t d, uint32_t k)
 {
-    const uint32_t most = (uint8_t)(n->ram_p[z] - 1u);
+    const uint32_t most = d ? (uint8_t)(n->ram_p[z] - 1u) / d : 0;
     if (k > most)
         k = most;
-    n->ram_p[z] = (uint8_t)(n->ram_p[z] - k);
+    n->ram_p[z] = (uint8_t)(n->ram_p[z] - k * d);
     return k;
 }
 
@@ -3303,7 +3182,7 @@ static int try_idle_skip(nes_t *n, uint32_t deadline)
     room = deadline - c->cycles;
     k = room / len2 - 1;                     /* leave the last iteration to run */
     if (idle_dec != 0xFFFF)
-        k = idle_dec_skip(n, idle_dec, k);
+        k = idle_dec_skip(n, idle_dec, 1, k);
     {
         uint32_t q;
         for (q = 0; q < idle_inc_n; q++)
@@ -3314,12 +3193,6 @@ static int try_idle_skip(nes_t *n, uint32_t deadline)
     return 1;
 }
 
-#ifdef LOOPSTATS
-uint32_t ls_runs, ls_stops, ls_skips, ls_static, ls_noidle, ls_changed;
-#define LS(x) (x)++
-#else
-#define LS(x)
-#endif
 #define RUN_CHUNK 8192u
 
 #ifdef __sh__
@@ -3337,10 +3210,34 @@ static struct {
     uint32_t cycles, len;          /* len: cycles of the last time round (0: none yet) */
     uint16_t pc, irqs;
     uint8_t a, x, y, s, p, reads_ppu, armed, status;
-    uint8_t inc_n, tries;
+    uint8_t inc_n, tries;          /* (inc_n + 4: it counts one down) */
     uint16_t inc[2];               /* counters the loop counts up (idle_inc) */
     uint16_t dec;                  /* and down (idle_dec) */
+    uint8_t inc_v[2], dec_v;       /* what they were at the last stop: the core may go
+                                    * round more than once from stop to stop (part of the
+                                    * loop not translated), and counts them each time */
 } arm;
+
+/* The loop has counters: note them at a stop (k = 0), or count k of the last times
+ * round, but only as many as keep the one that goes down from 0. Returns how many. */
+static __attribute__((noinline)) uint32_t arm_count(nes_t *n, uint32_t k)
+{
+    uint8_t *const dn = &n->ram_p[arm.dec & 0x7FFu];
+    uint32_t q;
+    if (k) {
+        if (arm.inc_n & 4u)
+            k = idle_dec_skip(n, arm.dec, (uint8_t)(arm.dec_v - *dn), k);
+        for (q = 0; q < (arm.inc_n & 3u); q++) {
+            uint8_t *const up = &n->ram_p[arm.inc[q]];
+            *up = (uint8_t)(*up + k * (uint8_t)(*up - arm.inc_v[q]));
+        }
+    }
+    arm.dec_v = *dn;
+    for (q = 0; q < 2; q++)
+        arm.inc_v[q] = n->ram_p[arm.inc[q]];
+    return k;
+}
+#define ARM_MARK(n) do { if (arm.inc_n) (void)arm_count(n, 0); } while (0)
 
 /*
  * Donkey Kong (and other early Nintendo games) spend most of each frame in
@@ -3552,7 +3449,6 @@ COLD_END
 
 static void loop_stop(nes_t *n, uint32_t target)
 {
-    LS(ls_stops);
     cpu6502_t *c = &n->cpu;
     const uint16_t pc = c->pc;
     const uint8_t p = cpu_get_p(c);
@@ -3577,6 +3473,7 @@ static void loop_stop(nes_t *n, uint32_t target)
                  * loop's length. */
                 arm.len = len;
                 arm.cycles = c->cycles;
+                ARM_MARK(n);
                 return;
             }
             if (!(c->jammed || c->nmi_pending || (c->irq_line && !c->i))) {
@@ -3588,6 +3485,7 @@ static void loop_stop(nes_t *n, uint32_t target)
                          * after the loop read it: let it run */
                         arm.status = n->ppu.status;
                         arm.cycles = c->cycles;
+                        ARM_MARK(n);
                         return;
                     }
                     if (n->hit_pending && (int32_t)(n->hit_at - deadline) < 0)
@@ -3598,17 +3496,14 @@ static void loop_stop(nes_t *n, uint32_t target)
                 }
                 if ((int32_t)(deadline - c->cycles) > (int32_t)(2 * len)) {
                     uint32_t k = (deadline - c->cycles) / len - 1;
-                    uint32_t q;
-                    if (arm.dec != 0xFFFF)
-                        k = idle_dec_skip(n, arm.dec, k);
-                    LS(ls_skips);
-                    for (q = 0; q < arm.inc_n; q++)
-                        n->ram_p[arm.inc[q]] = (uint8_t)(n->ram_p[arm.inc[q]] + k);
+                    if (arm.inc_n)
+                        k = arm_count(n, k);
                     c->cycles += k * len;
                     n->idle_skipped += k * len;
                 }
             }
             arm.cycles = c->cycles;            /* stays armed */
+            ARM_MARK(n);
             return;
         }
         if (len > 0 && len < 64 && arm.reads_ppu && arm.tries &&
@@ -3623,6 +3518,7 @@ static void loop_stop(nes_t *n, uint32_t target)
             arm.p = p;
             arm.len = 0;
             arm.cycles = c->cycles;
+            ARM_MARK(n);
             arm.tries--;
             return;
         }
@@ -3633,11 +3529,11 @@ static void loop_stop(nes_t *n, uint32_t target)
             arm.a = c->a; arm.x = c->x; arm.y = c->y; arm.s = c->s; arm.p = p;
             arm.len = len;
             arm.cycles = c->cycles;
+            ARM_MARK(n);
             return;
         }
         if (len > 0 && len < 64) {
             /* went round, but changed something: not a wait loop */
-            LS(ls_changed);
             c->noidle_map[pc & 0xFF] = (uint8_t)(pc >> 8);
             arm.armed = 0;
             return;
@@ -3653,7 +3549,6 @@ static void loop_stop(nes_t *n, uint32_t target)
         !(c->jammed || c->nmi_pending || (c->irq_line && !c->i))) {
         if ((int32_t)(target - c->cycles) > 6) {
             const uint32_t k = (target - c->cycles) / 3u - 1u;
-            LS(ls_skips);
             c->cycles += k * 3u;
             n->idle_skipped += k * 3u;
         }
@@ -3669,9 +3564,7 @@ static void loop_stop(nes_t *n, uint32_t target)
         arm.armed = 0;
         return;
     }
-    LS(ls_static);
     if (!idle_loop_static(n, pc, &reads_ppu) || idle_loop_start != pc) {
-        LS(ls_noidle);
         c->noidle_map[pc & 0xFF] = (uint8_t)(pc >> 8);
         arm.armed = 0;
         return;
@@ -3679,14 +3572,15 @@ static void loop_stop(nes_t *n, uint32_t target)
     arm.pc = pc;
     arm.irqs = c->sh2_pad;
     arm.len = 0;
-    arm.cycles = c->cycles;
     arm.a = c->a; arm.x = c->x; arm.y = c->y; arm.s = c->s; arm.p = p;
     arm.reads_ppu = (uint8_t)reads_ppu;
     arm.tries = 6;
-    arm.inc_n = idle_inc_n;
+    arm.inc_n = (uint8_t)(idle_inc_n + (idle_dec != 0xFFFF ? 4u : 0u));
     arm.inc[0] = idle_inc[0];
     arm.inc[1] = idle_inc[1];
     arm.dec = idle_dec;
+    arm.cycles = c->cycles;
+    ARM_MARK(n);
     if (reads_ppu) {
         ppu_sync(n);
         arm.status = n->ppu.status;
@@ -3721,10 +3615,6 @@ static void run_to(nes_t *n, uint32_t target)
 #endif
         left = lim - n->cpu.cycles;
         CPU_RUN(&n->cpu, left > RUN_CHUNK ? RUN_CHUNK : left);
-        LS(ls_runs);
-#ifdef PC_TRACE
-        { extern void pc_trace(nes_t *); pc_trace(n); }
-#endif
         if (n->cpu.sh2_loop == 2) {          /* stopped by a write: look again */
             n->cpu.sh2_loop = 0;
             continue;
@@ -3756,7 +3646,6 @@ static uint32_t mmc3_clock_at(const nes_t *n, uint32_t k)
 {
     return m3_at(n, k);
 }
-
 
 static void init_line_off(void)
 {
@@ -3861,10 +3750,8 @@ static inline __attribute__((always_inline)) void begin_boundary(nes_t *n, uint3
         if (n->latch_chr) {
             if (p->snap->rec[b]) {
                 ppu_line_state_t *ls = &p->snap->line[b];
-#ifndef PPU_NO_M2
                 ls->fe[0] = n->m2fe[0];
                 ls->fe[1] = n->m2fe[1];
-#endif
                 ls->mset = n->m2mset;
             }
             if (n->m2remap) {
@@ -3882,12 +3769,7 @@ static inline __attribute__((always_inline)) void begin_boundary(nes_t *n, uint3
     }
 }
 
-#ifdef COUNT_STATS
-extern unsigned long g_sync_calls, g_sync_lines, g_idle_try, g_idle_ok;
-#define STAT(x) (x)++
-#else
 #define STAT(x)
-#endif
 static __attribute__((noinline)) void ppu_sync_slow(nes_t *n)
 {
     const uint32_t now = n->cpu.cycles;
@@ -4058,7 +3940,6 @@ static __attribute__((noinline)) void sync_one_line(nes_t *n)
 /* (ppu_sync_hot, with line_dirty set) */
 static __attribute__((noinline)) void ppu_sync_line(nes_t *n)
 {
-#ifndef PPU_TRACE                            /* (there ppu_begin_line notes the line) */
     const ppu_t *const p = &n->ppu;
     const uint32_t nb = n->next_boundary;
     const int32_t d = (int32_t)(n->cpu.cycles - n->b_base);
@@ -4071,7 +3952,6 @@ static __attribute__((noinline)) void ppu_sync_line(nes_t *n)
             return;
         }
     }
-#endif
     ppu_sync_slow(n);
 }
 
@@ -4113,6 +3993,9 @@ static __attribute__((noinline)) void run_until(nes_t *n, uint32_t target)
     }
 }
 
+#if defined(__sh__) && defined(JIT_FRAME_BUDGET)
+static const void *jtab_now;                 /* the table the core's quick look-up was filled with */
+#endif
 void nes_run_frame_top(nes_t *n, uint8_t *fb, uint32_t pitch)
 {
     ppu_fastw_on = 0;                        /* (a new frame: armed again by a write) */
@@ -4120,9 +4003,8 @@ void nes_run_frame_top(nes_t *n, uint8_t *fb, uint32_t pitch)
 #if defined(__sh__) && defined(JIT_FRAME_BUDGET)
     {
         extern void cpu_sh2_jit_frame(uint32_t budget);
-        static const void *jtab;
-        if (jtab != n->cpu.sh2_jtab) {       /* translation switched on or off (L+R+Z): */
-            jtab = n->cpu.sh2_jtab;          /* the core's quick look-up does not check */
+        if (jtab_now != n->cpu.sh2_jtab) {   /* translation switched on or off (L+R+Z): */
+            jtab_now = n->cpu.sh2_jtab;      /* the core's quick look-up does not check */
             cpu_sh2_jit_flush();
         }
         cpu_sh2_jit_frame(JIT_FRAME_BUDGET);    /* (top + the next bottom) */
@@ -4319,7 +4201,7 @@ static const int16_t *state_times_load(const uint8_t *i, uint32_t *base, uint32_
     X(n->ppu.nt_phys, sizeof n->ppu.nt_phys) \
     X(n->ppu.chr_key, sizeof n->ppu.chr_key) \
     X(&n->ppu.chr_writable, 1) \
-    X(&n->apu, offsetof(apu_t, mem)) X(state_pad, 4) X(&n->apu.frac, 20) \
+    X(&n->apu, sizeof n->apu) X(state_pad, sizeof state_pad) \
     X(&n->apu_time, 4) X(&n->audio_start, 4) X(&n->apu_irq_at, 4) \
     X(&n->rng_loop, 1) \
     X(n->wram, n->mapper == 20 ? 0u : sizeof n->wram)   /* (FDS: fds_state_save) */ \
@@ -4334,8 +4216,8 @@ static const int16_t *state_times_load(const uint8_t *i, uint32_t *base, uint32_
     X(&n->hit_at, 4) X(&n->hit_pending, 1) \
     X(&n->cycle_base, 4) X(&n->dot_rem, 4) X(&n->frame, 4)
 
-/* (where the APU's pointer was: the same layout on every host) */
-static uint8_t state_pad[4];
+/* (the APU had more fields once: their place, so that older states still load) */
+static uint8_t state_pad[24];
 
 static void state_copy(uint8_t *d, const uint8_t *s, uint32_t len)
 {
@@ -4930,7 +4812,6 @@ static __attribute__((noinline)) uint8_t mapper_ex_read(nes_t *n, uint16_t a)
     }
     return (uint8_t)(a >> 8);
 }
-
 
 /* ==== more boards, from the nesdev wiki register descriptions ==== */
 
@@ -5631,3 +5512,286 @@ static __attribute__((noinline)) uint8_t oam_busy(nes_t *n)
     n->ppu.open_bus = r;
     return r;
 }
+
+#if defined(__sh__) && defined(JIT_FRAME_BUDGET)
+/* ---- Code translated before the game starts ----
+ * Most long frames are code that runs for the first time: interpreted for a while, then
+ * translated. Here the program is followed from its vectors over jumps, branches and calls,
+ * and all that is translated while "loading" is on the screen. First what surely is code; then
+ * what follows a routine's end and looks like code (routines that are only reached through
+ * tables). Where a jump leads into a part whose bank is not known, the banks in which a
+ * routine may start there. A wrong guess costs some code space, no more: a block belongs to its
+ * place in the ROM and its address, and is the one that would be made later on. */
+#define TA_SURE  9u                          /* 16ths of the code space for the first kind, */
+#define TA_MAYBE 7u                          /* and up to where the second kind is tried */
+typedef struct {
+    nes_t *n;
+    uint32_t *seen, *q, *m;                  /* a bit for each byte of PRG; the two lists */
+    uint32_t qmask, mmask, qin, qout, min, mout;
+    uint32_t size, unit, flo;                /* 8 KB pieces that are switched together; lowest fixed address */
+    uint32_t low16;                          /* 1: $8000-$BFFF is one piece, the rest is not (VRC6) */
+    uint32_t bank[4];                        /* mapped after the reset */
+} ta_t;
+#define TA_ITEM(off, pc) ((off) | (((pc) >> 13) & 3u) << 24)
+
+static const uint8_t *ta_host(const ta_t *t, uint32_t off)
+{
+    return prg8_at(t->n, off >> 13) + (off & 0x1FFFu);
+}
+static void ta_want(ta_t *t, uint32_t off, uint32_t pc)
+{
+    uint32_t *const w = &t->seen[off >> 5], bit = 1u << (off & 31u);
+    if ((*w & bit) || t->qin - t->qout > t->qmask)
+        return;
+    *w |= bit;
+    t->q[t->qin++ & t->qmask] = TA_ITEM(off, pc);
+}
+/* where address `to` is, seen from code at off / pc (~0: not known) */
+static uint32_t ta_find(const ta_t *t, uint32_t off, uint32_t pc, uint32_t to)
+{
+    const uint32_t s = (pc >> 13) & 3u, d = (to >> 13) & 3u, b = off >> 13;
+    uint32_t k;
+    if (s == d)
+        k = b;
+    else if (to >= t->flo)
+        k = t->bank[d];
+    else if (t->unit == 4u || (t->unit == 2u && !((s ^ d) & 2u)) || (t->low16 && !((s | d) & 2u)))
+        k = b - s + d;
+    else
+        return ~0u;
+    k = k * 0x2000u + (to & 0x1FFFu);
+    return k < t->size ? k : ~0u;
+}
+static void ta_jump(ta_t *t, uint32_t off, uint32_t pc, uint32_t to)
+{
+    uint32_t k, b;
+    if (to < 0x8000u || to >= 0xFFFAu)
+        return;
+    k = ta_find(t, off, pc, to);
+    if (k != ~0u) {
+        ta_want(t, k, to);
+        return;
+    }
+    {
+    const uint32_t unit = t->low16 && to < 0xC000u ? 2u : t->unit;
+    for (b = (to >> 13) & (unit - 1u); b * 0x2000u < t->size; b += unit) {
+        const uint8_t *h;
+        k = b * 0x2000u + (to & 0x1FFFu);
+        h = ta_host(t, k);
+        if ((!(k & 0x1FFFu) || h[-1] == 0x60 || h[-1] == 0x40 || ((k & 0x1FFFu) > 2u && h[-3] == 0x4C)) &&
+            cpu_sh2_jit_plausible(h, ta_host(t, k | 0x1FFFu)))
+            ta_want(t, k, to);
+    }
+    }
+}
+/* a routine that pulls its return address and jumps through (n): a table is behind the call */
+static int ta_table(const ta_t *t, uint32_t off)
+{
+    const uint8_t *h = ta_host(t, off);
+    uint32_t left = 0x1FFDu - (off & 0x1FFFu), k, pla = 0;
+    if ((off & 0x1FFFu) > 0x1FFDu)
+        return 0;
+    for (k = 0; k < 24u; k++) {
+        const uint32_t len = cpu_sh2_jit_oplen(h[0]);
+        if (h[0] == 0x68)
+            pla = 1;
+        else if (h[0] == 0x6C)
+            return (int)pla;
+        else if (h[0] == 0x20 || h[0] == 0x4C || h[0] == 0x60 || h[0] == 0x40)
+            break;
+        if (len > left)
+            break;
+        left -= len;
+        h += len;
+    }
+    return 0;
+}
+
+/* Straight code from off / pc up to the jump at `end`: does it take an address from a table and
+ * jump there? LDA table,X twice, then JMP (n), or two PHA and an RTS (one less then). */
+static void ta_tables(ta_t *t, uint32_t off, uint32_t pc, uint32_t end)
+{
+    const uint8_t *h = ta_host(t, off);
+    uint32_t a0 = 0, a1 = 0, pha = 0, lo, hi, step, i, p = pc, stop;
+    while (p < end) {
+        const uint32_t len = cpu_sh2_jit_oplen(h[0]);
+        if ((h[0] == 0xBD || h[0] == 0xB9) && h[2] >= 0x80) {
+            a0 = a1;
+            a1 = h[1] | ((uint32_t)h[2] << 8);
+        } else if (h[0] == 0x48) {
+            pha++;
+        }
+        p += len;
+        h += len;
+    }
+    if (p != end || !a0 || a0 == a1 || (h[0] == 0x60 ? pha != 2u : h[0] != 0x6C))
+        return;
+    lo = a0;
+    hi = a1;
+    if (h[0] == 0x60) {                      /* (the high byte is pushed first) */
+        lo = a1;
+        hi = a0;
+    } else if (a0 == a1 + 1u) {              /* (or taken first) */
+        lo = a1;
+        hi = a0;
+    }
+    step = hi == lo + 1u ? 2u : 1u;
+    stop = step == 1u && hi > lo ? hi : 0x10000u;        /* (the low bytes end where the high ones begin) */
+    for (i = 0; i < 256u && lo + i < stop; i += step) {
+        const uint32_t kl = ta_find(t, off, pc, lo + i), kh = ta_find(t, off, pc, hi + i);
+        uint32_t to, k;
+        if (kl == ~0u || kh == ~0u)
+            break;
+        to = ((*ta_host(t, kl) | ((uint32_t)*ta_host(t, kh) << 8)) + (h[0] == 0x60 ? 1u : 0u)) & 0xFFFFu;
+        if (to < 0x8000u) {
+            if (i > 4u)
+                break;
+            continue;
+        }
+        k = ta_find(t, off, pc, to);
+        if (k == ~0u) {
+            ta_jump(t, off, pc, to);
+            continue;
+        }
+        if (!cpu_sh2_jit_plausible(ta_host(t, k), ta_host(t, k | 0x1FFFu))) {
+            if (i > 4u)
+                break;
+            continue;
+        }
+        if (to > lo + i && to < stop)
+            stop = to;
+        ta_want(t, k, to);
+    }
+}
+
+void nes_translate_ahead(nes_t *n, void *work, uint32_t bytes)
+{
+    ta_t t;
+    uint32_t i, words, room = TA_SURE;
+    if (n->prg_size > 0x80000u || n->prg_size < 0x4000u || !n->cpu.sh2_jtab)
+        return;
+    cpu_sh2_jit_flush();
+    jtab_now = n->cpu.sh2_jtab;              /* (or the first frame would throw it all away) */
+    t.n = n;
+    t.size = n->prg_size;
+    words = t.size / 32u;
+    if (bytes < words * 4u + 0x5000u)
+        return;
+    t.seen = work;
+    for (i = 0; i < words; i++)
+        t.seen[i] = 0;
+    t.q = t.seen + words;                    /* 4,096 and 1,024 places */
+    t.qmask = 4095u;
+    t.m = t.q + 4096;
+    t.mmask = 1023u;
+    t.qin = t.qout = t.min = t.mout = 0;
+    for (i = 0; i < 4; i++) {
+        const uint8_t *const p = n->cpu.rmap[0x80 + i * 32];
+        if (!p)
+            return;
+        t.bank[i] = n->pin_buf && (uint32_t)(p - n->pin_buf) < n->pin_count * 0x2000u
+                    ? n->pin_first + (uint32_t)(p - n->pin_buf) / 0x2000u : (uint32_t)(p - n->prg) / 0x2000u;
+        if (t.bank[i] * 0x2000u >= t.size)
+            return;
+    }
+    t.unit = t.size <= 0x8000u || !nes_pin_useful(n) ? 4u : 1u;
+    t.flo = 0xE000u;
+    t.low16 = 0;
+    switch (n->mapper) {
+    case 1: case 2: case 10: case 16: case 68: case 70: case 71: case 78: case 89: case 93: case 94:
+    case 152: case 153: case 155: case 159: case 232:
+        t.unit = 2u;
+        t.flo = 0xC000u;
+        break;
+    case 9:
+        t.flo = 0xA000u;
+        break;
+    case 24: case 26:
+        t.low16 = 1;
+        break;
+    case 4: case 118: case 119: case 206: case 21: case 22: case 23: case 25: case 33: case 48: case 74:
+    case 76: case 80: case 88: case 95: case 116: case 154: case 207:
+        t.flo = 0xC000u;
+        break;
+    default:
+        break;
+    }
+    if (t.unit == 4u)
+        t.flo = 0x10000u;
+    /* the vectors; of boards that switch everything, each bank has its own */
+    for (i = (t.unit == 4u && t.size > 0x8000u) ? 3u : t.bank[3]; i * 0x2000u < t.size; i += 4u) {
+        const uint8_t *const v = prg8_at(n, i) + 0x1FFA;
+        const uint32_t off = i * 0x2000u;
+        ta_jump(&t, off, 0xE000u, v[0] | ((uint32_t)v[1] << 8));
+        ta_jump(&t, off, 0xE000u, v[4] | ((uint32_t)v[5] << 8));
+        ta_jump(&t, off, 0xE000u, v[2] | ((uint32_t)v[3] << 8));
+        if (t.unit != 4u)
+            break;
+    }
+    for (;;) {
+        uint32_t it, off, pc, last, to, next;
+        const uint8_t *h;
+        int r;
+        if (t.qin == t.qout) {               /* nothing sure left: the next that looks like code */
+            room = TA_MAYBE;
+            for (;;) {
+                if (t.min == t.mout)
+                    return;
+                it = t.m[t.mout++ & t.mmask];
+                off = it & 0xFFFFFFu;
+                h = ta_host(&t, off);
+                if (!(t.seen[off >> 5] & (1u << (off & 31u))) &&
+                    cpu_sh2_jit_plausible(h, ta_host(&t, off | 0x1FFFu)))
+                    break;
+            }
+            t.seen[off >> 5] |= 1u << (off & 31u);
+        } else {
+            it = t.q[t.qout++ & t.qmask];
+        }
+        off = it & 0xFFFFFFu;
+        pc = 0x8000u + (it >> 24) * 0x2000u + (off & 0x1FFFu);
+        h = ta_host(&t, off);
+        r = cpu_sh2_jit_ahead(h, pc, room, &last);
+        if (r < 0)
+            return;
+        if (!r)
+            last = pc;                       /* (one for the interpreter) */
+        else
+            ta_tables(&t, off, pc, last);
+        off += last - pc;
+        pc = last;
+        if ((off & 0x1FFFu) > 0x1FFDu)
+            continue;
+        h = ta_host(&t, off);
+        to = h[1] | ((uint32_t)h[2] << 8);
+        next = cpu_sh2_jit_oplen(h[0]);
+        if ((h[0] & 0x1F) == 0x10) {
+            ta_jump(&t, off, pc, (uint16_t)(pc + 2u + (uint32_t)(int8_t)h[1]));
+            ta_jump(&t, off, pc, pc + next);
+        } else if (h[0] == 0x20) {
+            const uint32_t k = to >= 0x8000u ? ta_find(&t, off, pc, to) : ~0u;
+            ta_jump(&t, off, pc, to);
+            if (k != ~0u && ta_table(&t, k)) {
+                uint32_t e = 0x1FFEu, a = (off & 0x1FFFu) + next;
+                for (h += next; a < e; a += 2u, h += 2) {   /* up to the first routine after it */
+                    to = h[0] | ((uint32_t)h[1] << 8);
+                    if (to < 0x8000u)
+                        break;
+                    if (((to ^ pc) & 0xE000u) == 0 && (to & 0x1FFFu) > a && (to & 0x1FFFu) < e)
+                        e = to & 0x1FFFu;
+                    ta_jump(&t, off, pc, to);
+                }
+            } else {
+                ta_jump(&t, off, pc, pc + next);
+            }
+        } else if (h[0] == 0x4C || h[0] == 0x60 || h[0] == 0x40 || h[0] == 0x6C) {
+            if (h[0] == 0x4C)
+                ta_jump(&t, off, pc, to);
+            if ((off & 0x1FFFu) + next < 0x1FF0u && t.min - t.mout <= t.mmask)
+                t.m[t.min++ & t.mmask] = TA_ITEM(off + next, pc);
+        } else if (h[0] != 0x00) {
+            ta_jump(&t, off, pc, pc + next);
+        }
+    }
+}
+#endif

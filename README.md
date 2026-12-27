@@ -36,7 +36,6 @@ Press X, Y or Z in the game list. Settings are kept with the saves, and count fr
 | Setting | Values |
 |---|---|
 | screen | **4:3** (default): the picture fills the screen, as on a TV. **16:15**: pixel perfect, every NES pixel is one Saturn pixel, with borders left and right |
-| input delay | **normal** (default): frames are shown at an even pace, which can cost a frame or two of delay in heavy games and disk games. **low**: every frame is shown as soon as it is ready. Heavy games stutter more |
 
 ## Saving: leave the game before you switch off!
 

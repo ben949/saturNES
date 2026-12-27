@@ -1,21 +1,18 @@
 /*
  * apu.h - NES 2A03 APU (sound): pulse x2, triangle, noise, DMC.
  *
- * One implementation, used twice:
- *   - On the emulating CPU, without sound output, so the parts the game can
- *     observe ($4015 status, length counters, frame and DMC IRQs) are exact.
- *     Every register write is also recorded, with its cycle time, in an
- *     apu_log_t for the current frame.
- *   - On the drawing CPU (Saturn slave SH-2), a second apu_t replays each
- *     frame's log and produces 16-bit PCM samples.
- * Both instances see the same writes at the same cycles, so they stay in step.
+ * Used twice:
+ *   - On the emulating CPU, for what the game can observe ($4015 status, length
+ *     counters, frame and DMC IRQs), which is exact. Every register write is also
+ *     recorded, with its cycle time, in an apu_log_t for the current frame.
+ *   - On the other CPU a second apu_t gets each frame's log, and its state becomes
+ *     the sound chip's settings (snd/snd_logic.c).
  */
 #ifndef APU_H
 #define APU_H
 
 #include <stdint.h>
 
-#define APU_SAMPLE_RATE  22050
 #define APU_LOG_MAX      1024
 #define APU_IRQ_SOURCE   0x02          /* bit used in cpu6502_t.irq_line */
 /* Expansion sound in the APU log (reg codes the APU itself ignores):
@@ -76,31 +73,17 @@ typedef struct apu {
     uint8_t  fc_mode5, fc_inhibit, irq_frame, irq_dmc;
     uint32_t fc_cycle;                 /* cycles since the frame counter was reset */
     uint32_t fc_next_at;               /* fc_cycle of the next sequencer event */
-
-    /* DMC sample reads (synth instance only): CPU page table, NULL = no reads */
-    uint8_t *const *mem;
-
-    /* synthesis state */
-    uint32_t frac;                     /* 16.16 cycles into the current sample */
-    int32_t  acc;                      /* weighted level x cycles for the sample */
-    uint32_t acc_cycles;
-    int32_t  hp_x, hp_y;               /* DC-removing high-pass filter */
 } apu_t;
 
 void    apu_init(apu_t *a);
 void    apu_write(apu_t *a, uint8_t reg, uint8_t val);   /* reg = addr - $4000 */
 uint8_t apu_read_status(apu_t *a);                       /* $4015 read (clears frame IRQ) */
 int     apu_irq(const apu_t *a);
-int     apu_irq_possible(const apu_t *a);   /* could an IRQ be raised without a register access? */
 /* CPU cycles until the APU could next raise an IRQ by itself (0 = could be
  * any time, e.g. DMC active; 0xFFFFFFFF = never). */
 uint32_t apu_cycles_to_irq(const apu_t *a);
 
-/* Advance without producing sound (emulating CPU). */
+/* Advance by this many cycles. */
 void    apu_run(apu_t *a, uint32_t cycles);
-
-/* Replay one frame's log, appending samples to out (at most max).
- * Returns the number of samples written. */
-uint32_t apu_synth_frame(apu_t *a, const apu_log_t *log, int16_t *out, uint32_t max);
 
 #endif

@@ -306,11 +306,6 @@ int nes_fds_apply(nes_t *n, const uint8_t *in, uint32_t len)
     return 0;
 }
 
-int nes_fds_unsaved(const nes_t *n)
-{
-    return n->fds.written && n->fds.drive != FDS_SPIN && n->fds.drive != FDS_RUN;
-}
-
 /* ---- save states (nes.c): the RAM, the tiles, the drive, the disk's changes ----
  * Most of the RAM is what a file on the disk had (the game's code), so each
  * page of 256 bytes is kept as its difference (XOR) from the file that is most
@@ -571,9 +566,6 @@ static void fds_motor(nes_t *n)
 {
     fds_t *f = &n->fds;
     const int on = (f->ctrl & 3) == 1 && f->cur != 0xFF;
-#ifdef FDS_DEBUG
-    { extern void fds_dbg_motor(nes_t *, int); fds_dbg_motor(n, on); }
-#endif
     if (!on) {
         f->drive = FDS_STOP;
         f->hold = 0;
@@ -828,9 +820,6 @@ static void fds_sound_again(nes_t *n)
 static void fds_write(nes_t *n, uint16_t a, uint8_t v)
 {
     fds_t *f = &n->fds;
-#ifdef FDS_DEBUG
-    { extern unsigned fds_dbg_w[256]; fds_dbg_w[a & 0xFF]++; }
-#endif
     if (a >= 0x4040) {
         if (a >= 0x40F0 && a <= 0x40F3 && f->patched)
             fds_fast(n, a, v);
@@ -920,9 +909,6 @@ static uint8_t fds_read(nes_t *n, uint16_t a)
 {
     fds_t *f = &n->fds;
     uint8_t r;
-#ifdef FDS_DEBUG
-    { extern unsigned fds_dbg_r[256]; fds_dbg_r[a & 0xFF]++; }
-#endif
     if (a >= 0x4040) {
         if (a == 0x40F1 && f->patched)
             return f->rdata;
@@ -951,9 +937,6 @@ static uint8_t fds_read(nes_t *n, uint16_t a)
         cpu_set_irq(&n->cpu, DISK_IRQ_SOURCE, 0);
         break;
     case 0x4032:
-#ifdef FDS_DEBUG
-        { extern unsigned fds_dbg_4032; fds_dbg_4032++; }
-#endif
         r = 0x40;
         if (f->cur == 0xFF)
             r |= 0x05;                       /* no disk (and so "protected") */
@@ -1144,6 +1127,8 @@ int nes_load_fds(nes_t *n, const uint8_t *disk, uint32_t size, uint8_t *mem,
         cpu_sh2_jit_ram_code(mem);
     }
     cpu_sh2_sel = cpu_sh2_m1 = 0;            /* (no other game's mapper) */
+    cpu_sh2_same81 = 0;
+    cpu_sh2_pads = n->pad;
     cpu_sh2_jit_init(&n->cpu, mem, 0x8000u + FDS_BIOS_BYTES);
     {
         extern void cpu_sh2_jit_fixed(uint16_t lo);

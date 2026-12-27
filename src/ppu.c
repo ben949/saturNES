@@ -1,6 +1,6 @@
 /*
- * ppu.c - NES 2C02 PPU: registers, VRAM, frame snapshots, and a scanline
- * renderer that works from a snapshot.
+ * ppu.c - NES 2C02 PPU: registers, VRAM and frame snapshots, and (PC tests
+ * only) a scanline renderer that works from a snapshot.
  *
  * Accuracy level: scanline. Scroll registers (loopy v/t/x) are emulated
  * exactly and applied once per line, so mid-frame scroll splits work at line
@@ -14,14 +14,17 @@
 
 #include <stddef.h>
 
-
+/* n: a multiple of 16; both 4-byte aligned */
 static void copy_bytes(void *dst, const void *src, size_t n)
 {
     uint32_t *d = dst;
     const uint32_t *s = src;
-    size_t i;
-    for (i = 0; i < n / 4; i++)
-        d[i] = s[i];
+    for (n /= 16; n; n--, d += 4, s += 4) {
+        d[0] = s[0];
+        d[1] = s[1];
+        d[2] = s[2];
+        d[3] = s[3];
+    }
 }
 
 /* ------------------------------------------------------------------------ */
@@ -47,17 +50,16 @@ typedef char rec_chk[(offsetof(ppu_line_state_t, v) == 32 && offsetof(ppu_line_s
                       offsetof(ppu_line_state_t, x) == 36 && offsetof(ppu_line_state_t, ctrl) == 37 &&
                       offsetof(ppu_line_state_t, mask) == 38 && offsetof(ppu_line_state_t, nt_phys) == 39 &&
                       offsetof(ppu_line_state_t, mset) == 43 &&
-#ifndef PPU_NO_M2
                       offsetof(ppu_line_state_t, fe) == 44 && sizeof(ppu_line_state_t) == 52 &&
-#else
-                      sizeof(ppu_line_state_t) == 44 &&
-#endif
                       (offsetof(ppu_t, nt_phys) & 3) == 0 && (offsetof(ppu_t, dpage) & 3) == 0 &&
                       sizeof(void *) == 4) ? 1 : -1];
 #endif
 
 #ifdef PPU_PAGE_4BPP
-static uint32_t spread4[256];             /* plane bit b -> 4-bit pixel 7-b */
+/* plane bit b -> 4-bit pixel 7-b. By the byte as a signed number (SPREAD4(-128) is $80's):
+ * the SH-2 loads bytes with their sign, so nothing has to be cut off first */
+static uint32_t spread4[256];
+#define SPREAD4      (spread4 + 128)
 #endif
 static int spread_ready;
 
@@ -78,7 +80,7 @@ static void init_spread(void)
             uint32_t w = 0;
             for (i = 0; i < 8; i++)
                 w |= (uint32_t)((v >> i) & 1) << (i * 4);
-            spread4[v] = w;
+            SPREAD4[(int8_t)v] = w;
         }
 #endif
     }
@@ -90,7 +92,7 @@ static void init_spread(void)
 
 static inline void decode_row(uint8_t *dst, uint8_t lo, uint8_t hi)
 {
-    *(uint32_t *)dst = spread4[lo] | (spread4[hi] << 1);
+    *(uint32_t *)dst = SPREAD4[(int8_t)lo] | (SPREAD4[(int8_t)hi] << 1);
 }
 #else
 #define ROW_BYTES 8
@@ -104,37 +106,21 @@ static inline void decode_row(uint8_t *dst, uint8_t lo, uint8_t hi)
 
 static void decode_page(uint8_t *dst, const uint8_t *raw)
 {
-    int t, r;
-    if (((uintptr_t)raw & 3u) == 0u) {
-        const uint32_t *w = (const uint32_t *)raw;
-        for (t = 0; t < 64; t++, w += 4, dst += 8 * ROW_BYTES) {
-            const uint32_t lo0 = w[0], lo1 = w[1];
-            const uint32_t hi0 = w[2], hi1 = w[3];
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-            decode_row(dst + 0 * ROW_BYTES, (uint8_t)(lo0 >> 24), (uint8_t)(hi0 >> 24));
-            decode_row(dst + 1 * ROW_BYTES, (uint8_t)(lo0 >> 16), (uint8_t)(hi0 >> 16));
-            decode_row(dst + 2 * ROW_BYTES, (uint8_t)(lo0 >> 8),  (uint8_t)(hi0 >> 8));
-            decode_row(dst + 3 * ROW_BYTES, (uint8_t)lo0,         (uint8_t)hi0);
-            decode_row(dst + 4 * ROW_BYTES, (uint8_t)(lo1 >> 24), (uint8_t)(hi1 >> 24));
-            decode_row(dst + 5 * ROW_BYTES, (uint8_t)(lo1 >> 16), (uint8_t)(hi1 >> 16));
-            decode_row(dst + 6 * ROW_BYTES, (uint8_t)(lo1 >> 8),  (uint8_t)(hi1 >> 8));
-            decode_row(dst + 7 * ROW_BYTES, (uint8_t)lo1,         (uint8_t)hi1);
-#else
-            decode_row(dst + 0 * ROW_BYTES, (uint8_t)lo0,         (uint8_t)hi0);
-            decode_row(dst + 1 * ROW_BYTES, (uint8_t)(lo0 >> 8),  (uint8_t)(hi0 >> 8));
-            decode_row(dst + 2 * ROW_BYTES, (uint8_t)(lo0 >> 16), (uint8_t)(hi0 >> 16));
-            decode_row(dst + 3 * ROW_BYTES, (uint8_t)(lo0 >> 24), (uint8_t)(hi0 >> 24));
-            decode_row(dst + 4 * ROW_BYTES, (uint8_t)lo1,         (uint8_t)hi1);
-            decode_row(dst + 5 * ROW_BYTES, (uint8_t)(lo1 >> 8),  (uint8_t)(hi1 >> 8));
-            decode_row(dst + 6 * ROW_BYTES, (uint8_t)(lo1 >> 16), (uint8_t)(hi1 >> 16));
-            decode_row(dst + 7 * ROW_BYTES, (uint8_t)(lo1 >> 24), (uint8_t)(hi1 >> 24));
-#endif
-        }
-        return;
+#ifdef PPU_PAGE_4BPP
+    const int8_t *r = (const int8_t *)raw;
+    uint32_t *d = (uint32_t *)(void *)dst;
+    int t;
+#define ROW(k) d[k] = SPREAD4[r[k]] | (SPREAD4[r[(k) + 8]] << 1);
+    for (t = 64; t; t--, r += 16, d += 8) {
+        ROW(0) ROW(1) ROW(2) ROW(3) ROW(4) ROW(5) ROW(6) ROW(7)
     }
+#undef ROW
+#else
+    int t, r;
     for (t = 0; t < 64; t++, raw += 16)
         for (r = 0; r < 8; r++, dst += ROW_BYTES)
             decode_row(dst, raw[r], raw[r + 8]);
+#endif
 }
 
 /* ------------------------------------------------------------------------ */
@@ -293,28 +279,8 @@ static void update_attr(ppu_t *p, int page, int offset)
 #endif
 }
 
-#ifdef PPU_TRACE
-/* Host tracing only (tests/host_run.c): what the CPU writes to the PPU
- * registers, and what it reads back from $2002, with the line number. */
-uint16_t ppu_trace_line;
-uint16_t ppu_trace[4096][3];   /* line, register (0x300 + mode: mirroring), value */
-int      ppu_trace_n;
-static void ppu_trace_add(uint16_t what, uint16_t v)
-{
-    if (ppu_trace_n < 4096) {
-        ppu_trace[ppu_trace_n][0] = ppu_trace_line;
-        ppu_trace[ppu_trace_n][1] = what;
-        ppu_trace[ppu_trace_n][2] = v;
-        ppu_trace_n++;
-    }
-}
-#endif
-
 void ppu_set_mirroring(ppu_t *p, int mode)
 {
-#ifdef PPU_TRACE
-    ppu_trace_add(0x300, (uint16_t)mode);
-#endif
     static const uint8_t map[4][4] = {
         { 0, 0, 0, 0 }, { 1, 1, 1, 1 }, { 0, 1, 0, 1 }, { 0, 0, 1, 1 }
     };
@@ -484,8 +450,6 @@ void ppu_init(ppu_t *p, cpu6502_t *cpu, ppu_page_t *pool, int32_t count)
     ppu_set_mirroring(p, PPU_MIRROR_HORIZONTAL);
 }
 
-
-
 /* ------------------------------------------------------------------------ */
 /* VRAM access                                                              */
 
@@ -527,10 +491,6 @@ static void vram_write(ppu_t *p, uint16_t a, uint8_t v)
 
 uint8_t ppu_read(ppu_t *p, uint16_t addr)
 {
-#ifdef PPU_TRACE
-    if ((addr & 0xE007) == 0x2002)
-        ppu_trace_add(0x2002, p->status);
-#endif
     uint8_t r = p->open_bus;
     switch (addr & 7) {
     case 2:
@@ -580,7 +540,7 @@ void ppu_fastw_arm(ppu_t *p, uint32_t until)
     f->cw_ok = cw_ok;
     f->gen = p->chr_gen;
     f->ppu = p;
-    f->spread = spread4;
+    f->spread = SPREAD4;
     f->dirty = &p->line_dirty;
     f->ver = &p->ciram_ver;
     for (s = 0; s < 8; s++) {
@@ -726,7 +686,6 @@ uint32_t ppu_fastw_run(const uint8_t *src, uint8_t val, uint32_t n)
  * (Battletoads streams ~320 bytes of CHR a frame) */
 void ppu_write(ppu_t *p, uint16_t addr, uint8_t v)
 {
-#ifndef PPU_TRACE
     if ((addr & 7) == 7) {
         const uint32_t a = p->v & 0x3FFFu;
         if (a < 0x2000u && p->chr_writable && p->cw_epoch == p->epoch &&
@@ -742,17 +701,12 @@ void ppu_write(ppu_t *p, uint16_t addr, uint8_t v)
             return;
         }
     }
-#endif
     ppu_write_slow(p, addr, v);
 }
 
 static __attribute__((noinline)) void ppu_write_slow(ppu_t *p, uint16_t addr, uint8_t v)
 {
     ppu_fastw_on = 0;
-#ifdef PPU_TRACE
-    if (addr <= 0x3FFF)
-        ppu_trace_add(addr, v);
-#endif
     p->open_bus = v;
     p->line_dirty = 1;
     switch (addr & 7) {
@@ -863,15 +817,16 @@ static void count_sprites(ppu_t *p)
     const uint8_t *o = p->oam;
 
     p->oam_dirty = 0;
-    for (i = 0; i < 64; i++)
-        if (o[i * 4] < 239)
-            on++;
+    for (i = 0; i < 64; i += 4, o += 16)
+        on += (uint32_t)(o[0] < 239) + (o[4] < 239) + (o[8] < 239) + (o[12] < 239);
+    o = p->oam;
     if (on <= 8) {
         p->any_ovf = 0;                  /* line_cnt is not used then */
         return;
     }
-    for (i = 0; i < 65; i++)
-        d32[i] = 0;
+    for (i = 0; i < 64; i += 4)
+        d32[i] = d32[i + 1] = d32[i + 2] = d32[i + 3] = 0;
+    d32[64] = 0;
     for (i = 0; i < 64; i++) {
         const uint32_t y = (uint32_t)o[i * 4] + 1;
         if (y < 240) {
@@ -1086,10 +1041,8 @@ void ppu_rerecord_line(ppu_t *p, int line, uint16_t v)
     ls->mask = (p->mask & 0x18) ? p->mask : 0;
     for (k = 0; k < 4; k++)
         ls->nt_phys[k] = p->nt_phys[k];
-#ifndef PPU_NO_M2
     ls->fe[0] = 0;
     ls->fe[1] = 0;
-#endif
     ls->mset = p->spr_sep ? ppu_spr_set_index(p, line) : 0;
     p->snap->rec[line] = (uint8_t)(1u + p->pal_cur);
     p->line_dirty = 1;                        /* (the next line is recorded too) */
@@ -1129,9 +1082,6 @@ void ppu_pal_split(ppu_t *p)
 
 int ppu_begin_line(ppu_t *p, int line)
 {
-#ifdef PPU_TRACE
-    ppu_trace_line = (uint16_t)line;
-#endif
     const uint8_t mask = p->mask;
     int y0;
 
@@ -1155,10 +1105,8 @@ int ppu_begin_line(ppu_t *p, int line)
         ls->nt_phys[1] = p->nt_phys[1];
         ls->nt_phys[2] = p->nt_phys[2];
         ls->nt_phys[3] = p->nt_phys[3];
-#ifndef PPU_NO_M2
         ls->fe[0] = 0;
         ls->fe[1] = 0;
-#endif
         ls->mset = p->spr_sep ? ppu_spr_set_index(p, line) : 0;
         p->snap->rec[line] = (uint8_t)(1u + p->pal_cur);
         p->line_dirty = 0;
@@ -1188,9 +1136,6 @@ uint32_t ppu_status_change_line(ppu_t *p, uint32_t from, uint32_t ahead)
     uint32_t line = 240;
     const int show_spr = (p->mask & 0x10) != 0;
 
-#ifdef IDLE_OLD
-    return from;
-#endif
     if (from >= 240)
         return from;
     if (p->oam_dirty)

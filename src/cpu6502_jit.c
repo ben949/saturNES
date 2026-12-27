@@ -1,6 +1,6 @@
 /*
  * cpu6502_jit.c - translation of 6502 code into SH-2 code for the assembly
- * core (cpu6502_sh2.S). SH-2 builds only.
+ * core (cpu6502_sh2.sx). SH-2 builds only.
  *
  * A block is a straight run of instructions starting at a jump target and
  * ending after the first jump, branch, return, CLI/PLP, or before anything
@@ -37,9 +37,7 @@ typedef struct {                         /* layout used by .Ljit_next */
 } jent_t;
 
 #define JTAB_N      2048
-#define JCODE_WORDS (116 * 1024 / 2)   /* (more comes from main.c: cpu_sh2_jit_extra). 116, not 120:
-                                         * room for the heap's 3 KB above ___end (see HANDOFF.md),
-                                         * and 2 KB for the per-line paths of 2026-12-21 (nes.c) */
+#define JCODE_WORDS (116 * 1024 / 2)   /* (more comes from main.c: cpu_sh2_jit_extra) */
 #define BLOCK_MAXC  120
 #define BLOCK_MAXI  40
 
@@ -101,6 +99,11 @@ void cpu_sh2_jit_forget(const void *lo, const void *hi);
  * game finds most of its code ready, instead of taking a few long frames.
  * The table has two places for an address, too few for so many blocks: one that
  * loses its place is kept aside (JR_SIDE) and put back when it is needed again. */
+/* (see "blocks without a place in the table") */
+typedef struct { uint32_t key, code; } rside_t;   /* key: offset in the ROM | 8 KB window << 20 | most cycles << 22; 0: free */
+static rside_t *rside;
+static uint32_t rside_n;
+void cpu_sh2_jit_side(void *mem);
 static uint8_t *jram;                        /* 0: a cartridge game */
 static cpu6502_t *jcpu;
 static uint32_t jq_in, jq_out;
@@ -342,6 +345,7 @@ void cpu_sh2_jit_rom2(const void *mem, uint32_t size)
 void cpu_sh2_jit_forget(const void *lo, const void *hi)
 {
     uint32_t i;
+    cpu_sh2_jit_side(rside);
     for (i = 0; i < JTAB_N + JFAST_N; i++)
         if (jtab[i].host >= (uint32_t)lo && jtab[i].host < (uint32_t)hi) {
             jtab[i].host = 0;
@@ -368,7 +372,7 @@ static inline void purge_range(const void *addr, uint32_t bytes)
     else if (cpu_sh2_jit_purge)
         cpu_sh2_jit_purge();
 }
-uint32_t cpu_sh2_jit_blocks, cpu_sh2_jit_evictions, cpu_sh2_jit_distinct;
+uint32_t cpu_sh2_jit_blocks;
 
 static const uint8_t op_len[256] = {
     1,2,1,2,2,2,2,2,1,2,1,2,3,3,3,3, 2,2,1,2,2,2,2,2,1,3,1,3,3,3,3,3,
@@ -397,11 +401,7 @@ void cpu_sh2_jit_init(cpu6502_t *c, const uint8_t *rom, uint32_t size)
     rom_lo = rom;
     rom_hi = rom + size;
     rom2_lo = rom2_hi = 0;
-#ifdef JIT_OFF
-    c->sh2_jtab = 0;
-#else
     c->sh2_jtab = jtab;
-#endif
     if (cpu_sh2_jit_purge)
         cpu_sh2_jit_purge();
 }
@@ -421,6 +421,7 @@ static void flush_all(void)
     uint32_t i;
     cpu_sh2_jit_flushes++;
     ndefer = 0;
+    cpu_sh2_jit_side(rside);
     if (jram && jcpu) {
         for (i = 0; i < 0x1400u; i++)
             JR_SEEN[i] = 0;
@@ -453,12 +454,13 @@ void cpu_sh2_jit_extra(int i, void *mem, uint32_t bytes)
 #include "jit_emit.h"
 
 static int translate(cpu6502_t *c, const uint8_t *host, uint16_t pc0, jent_t *e, int may_flush);
+static uint32_t jahead_last;                 /* address of the last block's last instruction */
 
 /* Translations allowed in the current frame (set by the emulator each
  * frame): a burst of new code (a new level, a flush) is spread over a few
  * frames instead of making one frame very long. */
 uint32_t cpu_sh2_jit_budget = 0xFFFFFFFFu;
-uint32_t cpu_sh2_jit_frame_max, cpu_sh2_jit_frame_used;
+uint32_t cpu_sh2_jit_frame_max;
 
 /* Once a frame, between frames: a new translation budget, deferred links
  * armed again. */
@@ -544,6 +546,89 @@ static uint16_t *emit_tpl(uint16_t *dst, const ins_t *in, uint32_t rem)
 }
 
 static void ram_follow(uint32_t pc);
+/* ---- Cartridge games: blocks without a place in the table ----
+ * The table has two places for an address. With all of a game's code translated before it
+ * starts that is too few for many: a block that has no place, or loses it to another, is kept
+ * here and put back when the game comes to it (it was made again before). 1,024 of 8 bytes,
+ * wherever the frontend has them (slow memory will do: looked at only where a block is missing). */
+#define RS_N     (JIT_SIDE_BYTES / sizeof(rside_t))
+#define RS_TRY   24u
+#define RS_GONE  0x3FFFFFu                   /* a key that no block has: taken out (0: never used, a search ends) */
+#define RS_FIRST(key) (((key) * 0x9E3779B1u) >> 16 & (RS_N - 1u))
+void cpu_sh2_jit_side(void *mem)             /* 8 KB, 4-byte aligned, or 0 */
+{
+    uint32_t i;
+    rside = mem;
+    rside_n = 0;
+    if (rside)
+        for (i = 0; i < RS_N; i++)
+            rside[i].key = 0;
+}
+#pragma GCC push_options
+#pragma GCC optimize ("Os")
+static uint32_t rside_key(uint32_t host, uint32_t pc)
+{
+    const uint32_t lo = (uint32_t)rom_lo, lo2 = (uint32_t)rom2_lo;
+    uint32_t off;
+    if (host - lo < (uint32_t)rom_hi - lo && host - lo < 0x80000u)
+        off = host - lo;
+    else if (lo2 && host - lo2 < (uint32_t)rom2_hi - lo2)
+        off = 0x80000u + (host - lo2);
+    else
+        return 0;
+    return pc < 0x8000u ? 0 : off | ((pc >> 13) & 3u) << 20;
+}
+static __attribute__((noinline)) int rside_put(const jent_t *e)      /* 1: it is there */
+{
+    const uint32_t key = rside_key(e->host, e->pc);
+    uint32_t i = RS_FIRST(key), k;
+    if (!rside || !e->code || e->max > 0x3FFu || (e->host == (uint32_t)rom_lo))
+        return 0;
+    if (!key || rside_n >= RS_N - 64u)
+        return 0;
+    for (k = 0; k < RS_TRY; k++, i = (i + 1u) & (RS_N - 1u))
+        if (!rside[i].key || rside[i].key == RS_GONE) {
+            rside[i].key = key | (uint32_t)e->max << 22;
+            rside[i].code = (uint32_t)e->code;
+            rside_n++;
+            return 1;
+        }
+    return 0;
+}
+/* the block for host / pc, taken out of there into e (what e had goes there instead) */
+static __attribute__((noinline)) int rside_take(jent_t *e, uint32_t host, uint32_t pc, int look)
+{
+    const uint32_t key = rside_key(host, pc);
+    uint32_t i = RS_FIRST(key), k;
+    if (!rside_n || !key)
+        return 0;
+    for (k = 0; k < RS_TRY; k++, i = (i + 1u) & (RS_N - 1u)) {
+        const uint32_t v = rside[i].key;
+        if (!v)
+            return 0;
+        if ((v & 0x3FFFFFu) == key) {
+            const void *const code = (const void *)rside[i].code;
+            if (look)
+                return 1;
+            rside[i].key = RS_GONE;
+            rside_n--;
+            if (e->code)
+                (void)rside_put(e);
+            if (e->host)
+                fast_of(e->host)->host = 0;
+            fast_of(host)->host = 0;
+            e->host = host;
+            e->pc = (uint16_t)pc;
+            e->hits = 0;
+            e->max = (uint16_t)(v >> 22);
+            e->code = code;
+            return 1;
+        }
+    }
+    return 0;
+}
+#pragma GCC pop_options
+
 static int translate(cpu6502_t *c, const uint8_t *host, uint16_t pc0, jent_t *e, int may_flush)
 {
     static ins_t ins[BLOCK_MAXI];
@@ -559,10 +644,15 @@ static int translate(cpu6502_t *c, const uint8_t *host, uint16_t pc0, jent_t *e,
         cpu_sh2_jit_budget++;                /* (not a translation) */
         return 1;
     }
+    if (rside_n && !jram && rside_take(e, (uint32_t)host, pc0, 0)) {
+        cpu_sh2_jit_budget++;
+        return 1;
+    }
     if (e->code && e->host != (uint32_t)host) {
-        cpu_sh2_jit_evictions++;
         if (jram)
             ram_aside(e);
+        else if (rside)
+            (void)rside_put(e);
     }
     /* the cache may hold the entry's old block or an old one for host */
     if (e->host)
@@ -709,6 +799,7 @@ static int translate(cpu6502_t *c, const uint8_t *host, uint16_t pc0, jent_t *e,
     p = emit_pool(p, 0);
     if (g.bad)
         return 0;
+    jahead_last = in[-1].pc;
     jcode_used = (uint32_t)(p - jbuf);
     jcode_used = (jcode_used + 1) & ~1u;     /* keep blocks 4-byte aligned */
     purge_range(out, (uint32_t)(&jbuf[jcode_used] - out) * 2u);
@@ -843,6 +934,65 @@ int cpu_sh2_ram_ahead(void)
     c->sh2_lim = slim;
     return 1;
 }
+/* A cartridge game's code at host (address pc), before the game starts (nes.c,
+ * nes_translate_ahead): the same block that the game would get when it comes there.
+ * room: 16ths of the code space that may be used. *last: address of the block's last
+ * instruction. 1 translated, 0 not (cannot be, or no place in the table), -1 no more room. */
+int cpu_sh2_jit_ahead(const uint8_t *host, uint32_t pc, uint32_t room, uint32_t *last)
+{
+    cpu6502_t *const c = jcpu;
+    const uint32_t start = c->sh2_start, slim = c->sh2_lim;
+    jent_t *e = pair_of((uint32_t)host), none;
+    int r;
+    if (!c->sh2_jtab || jcode_words() + 1024u > jcode_all() / 16u * room)
+        return -1;
+    if (e[0].code)
+        e++;
+    if (e->code) {                           /* (not in place of another) */
+        if (!rside || rside_n >= RS_N - 128u)
+            return -1;
+        none.host = 0;
+        none.code = 0;
+        e = &none;
+    }
+    c->sh2_start = 0x8000u;
+    c->sh2_lim = 0x10000u;
+    r = translate(c, host, (uint16_t)pc, e, 0);
+    *last = jahead_last;
+    if (r && e == &none)
+        (void)rside_put(e);
+    c->sh2_start = start;
+    c->sh2_lim = slim;
+    return r;
+}
+/* Can code start here? A few instructions that make sense, up to a jump. */
+int cpu_sh2_jit_plausible(const uint8_t *h, const uint8_t *end)
+{
+    uint32_t k;
+    for (k = 0; k < 24u && h + 3 <= end; k++) {
+        const uint8_t op = h[0];
+        const uint32_t o = op_info[op].ol & 63u, len = op_len[op], a = h[1] | ((uint32_t)h[2] << 8);
+        if (op == 0x60 || op == 0x40 || op == 0x6C)
+            return k > 0;
+        if (op == 0x00 || (op & 3) == 3 || (o == O_NOP && op != 0xEA) ||
+            (o == O_NONE && op != 0x08 && op != 0x28 && op != 0x58 && op != 0x78 && op != 0xD8 && op != 0xF8 && op != 0xBA &&
+             !(op_info[op].ol & INF_OK)))
+            return 0;
+        if (len == 3u) {
+            if ((a >= 0x800u && a < 0x2000u) || (a >= 0x2008u && a < 0x4000u) || (a >= 0x4020u && a < 0x6000u))
+                return 0;
+            if (op == 0x20 || op == 0x4C) {
+                if (a < 0x6000u)
+                    return 0;
+                if (op == 0x4C)
+                    return 1;
+            }
+        }
+        h += len;
+    }
+    return k == 24u;
+}
+uint32_t cpu_sh2_jit_oplen(uint8_t op) { return op_len[op]; }
 #pragma GCC pop_options
 
 /* Called by the core (.Ljit_link): a block's exit at `a` (its link area)

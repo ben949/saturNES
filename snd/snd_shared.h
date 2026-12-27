@@ -4,10 +4,9 @@
  * sees them as they are, the SH-2 at 0x25A00000 + offset.
  *
  * The emulator (master SH-2) records every APU register write of an NES
- * frame with its CPU cycle (apu_log_t). At the end of the frame it copies
- * the log into the queue below. The 68000 replays the queued frames in real
- * time through its own copy of the APU's control logic (envelopes, sweeps,
- * length counters, frame sequencer) and sets the SCSP's slots: pulse 1/2 and
+ * frame with its CPU cycle (apu_log_t). The slave SH-2 replays that log through
+ * the APU's control logic (snd_logic.c) and puts the resulting SCSP register
+ * writes into the queue below. The 68000 does them at the right moments: pulse 1/2 and
  * triangle play looped one-period waveforms, noise plays the NES noise
  * generator's bit sequence, and DMC samples are decoded to PCM by the SH-2.
  */
@@ -123,7 +122,6 @@
 /* and the DAC level: its mean while the sample plays, and what it leaves behind (the
  * DMC's level turns the triangle and noise down) */
 #define SND_PSEUDO_LVL  0x1C            /* 0x1C, 0x1D */
-
 
 /* The DMC's DAC level as a 16-bit sample value (the NES mixer's curve with the
  * triangle at its mean, centred on level 64; its scale: gen_tables.py's U): the

@@ -9,11 +9,12 @@
  *    ppu_frame_t snapshot; at the start of vblank it copies VRAM, OAM, palette
  *    and the per-line sprite lists into the same snapshot.
  *
- *  - ppu_render_line(): a pure function that draws one line from a finished
- *    snapshot. On the Saturn it runs on the slave SH-2 while the master SH-2
- *    emulates the next frame.
+ *  - the picture, made from a finished snapshot while the next frame is
+ *    emulated: on the Saturn by its video chips (video.c, on the slave SH-2).
+ *    ppu_render_line(), a pure function that draws one line, is for tests on a
+ *    PC (not built with PPU_NO_SW_RENDER).
  *
- * Output format (one line = PPU_LINE_BYTES bytes, 4-byte aligned):
+ * Its output format (one line = PPU_LINE_BYTES bytes, 4-byte aligned):
  *   each byte is 32 + (palette << 2 | pixel) for the background (palettes
  *   0-3) and 48 + (palette << 2 | pixel) for sprites, i.e. an index into the
  *   frame's 32-entry NES palette offset by 32. The line holds 33 tiles from
@@ -46,17 +47,11 @@ typedef struct ppu_line_state {
     uint8_t  nt_phys[4];
     uint8_t  mset;                     /* MMC2/4: bank set (ppu_frame_t.m2) of the
                                         * background's other bank (bit 7: FE) */
-#ifndef PPU_NO_M2
     uint32_t fe[2];                    /* MMC2/4: nametable columns of this line's
                                         * quadrant (q of v) and the next (q ^ 1)
                                         * drawn with that other bank */
-#endif
 } ppu_line_state_t;
-#ifdef PPU_NO_M2
-#define LS_FE(ls, i) 0u
-#else
 #define LS_FE(ls, i) ((ls)->fe[i])
-#endif
 
 /* A decoded pattern page: 64 tiles x 8 rows x 8 pixels, one byte per pixel
  * (0-3). Pages live in a pool; the snapshot references them per line, so a
@@ -295,10 +290,8 @@ static inline void ppu_record_line(ppu_t *p, int line)
     d[9] = ((uint32_t)p->x << 24) | ((uint32_t)p->ctrl << 16) |
            ((uint32_t)((mask & 0x18) ? mask : 0) << 8) | (np >> 24);
     d[10] = (np << 8) | (p->spr_sep ? ppu_spr_set_index(p, line) : 0u);
-#ifndef PPU_NO_M2
     d[11] = 0;
     d[12] = 0;
-#endif
 #else
     int k;
     for (k = 0; k < 8; k++)
@@ -310,10 +303,8 @@ static inline void ppu_record_line(ppu_t *p, int line)
     ls->mask = (mask & 0x18) ? mask : 0;
     for (k = 0; k < 4; k++)
         ls->nt_phys[k] = p->nt_phys[k];
-#ifndef PPU_NO_M2
     ls->fe[0] = 0;
     ls->fe[1] = 0;
-#endif
     ls->mset = p->spr_sep ? ppu_spr_set_index(p, line) : 0;
 #endif
     p->snap->rec[line] = (uint8_t)(1u + p->pal_cur);

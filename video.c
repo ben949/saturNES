@@ -24,15 +24,8 @@
  *   0x01000  one sprite list per slot
  *   0x10000  sprite characters: the same 2 KB per pool page, 4 bpp
  *
- * A frame (slot) goes through: built by the drawing CPU, which links it
- * into the VDP1 command table straight away -> VDP1 draws it during the
- * next field (the vblank interrupt notes it as pending) -> shown (at the
- * vblank after that, VDP2 switches to its map, scroll table and colours,
- * the moment VDP1's picture of it appears).
- * A frame that is ready early enough in the field it was emulated in does not
- * wait for the next one (_draw_now): VDP1 is started by hand, wipes the sprites
- * it drew at the field's start and draws the new ones, and the frame is shown
- * at the very next vblank: a field (16.7 ms) sooner.
+ * A frame (slot) goes through: built by the drawing CPU -> waiting (seldom) -> pending (VDP1
+ * draws its list, or has) -> shown. See "From a frame to the screen".
  */
 #include <yaul.h>
 #include <string.h>
@@ -43,8 +36,7 @@
 #define COLD_CODE _Pragma("GCC push_options") _Pragma("GCC optimize (\"Os\")")
 #define COLD_END  _Pragma("GCC pop_options")
 
-
-#define SLOTS        6        /* building, 2 waiting, linked, pending, shown */
+#define SLOTS        6        /* building, waiting, pending, shown; two to spare */
 /* Full width (the menu's "4:3"): the display runs with 640 dots a line, so that each NES pixel is 2 or
  * 3 dots wide (with 320 it was 1 or 2: one eye of a face twice as wide as the other).
  * NBG0 is zoomed by VDP2 (WIDE_STEP / 256 NES pixels a dot), and the sprites' rows are
@@ -118,7 +110,6 @@ typedef struct { uint32_t what, ver; } ws_t;
 static uint8_t _ws_used[WS_N];   /* the frame that used it last (lowest 8 bits) */
 static uint8_t _ws_now;
 
-
 #define VDP2_REG16(off) (*(volatile uint16_t *)VDP2(off))
 #define VDP1_REG16(off) (*(volatile uint16_t *)VDP1(off))
 
@@ -135,44 +126,27 @@ static slot_state_t _slot[SLOTS] __uncached;
 
 /* slot pipeline (see above); written by the drawing CPU and the vblank
  * interrupt only in the orders described at each use */
-static volatile int32_t _linked __uncached = -1;   /* current VDP1 jump target */
-static volatile int32_t _drawn __uncached = -1;    /* what VDP1 drew last field */
-static volatile int32_t _pending __uncached = -1;  /* drawn, VDP2 not yet switched */
+static volatile int32_t _pending __uncached = -1;  /* in VDP1's picture that is not shown, drawn or being drawn */
 static volatile int32_t _shown __uncached = -1;
-/* Even pacing (normal mode): every frame carries the field its emulation
- * started in; VDP1 draws it from field + _delay (so it is on screen one
- * field later), however early it was ready. A frame that was not ready in
- * time makes the delay one field longer for good; after a long run of
- * frames ready a field early, it gets shorter again. So frames reach the
- * screen at a steady interval even when the work per frame varies.
- * Delay 0: drawn in the field it started in (_draw_now). A game whose frames
- * are sometimes too long for that gets there less and less often (_early_need):
- * every change of the delay is a frame shown twice or not at all.
- * video_delay_min 1 (disk games): never 0, a field more of input lag, but then a
- * long frame is seldom late.
- * video_low_lag 1 (setting "input delay: low"): no pacing. The delay is always 0, and a
- * late frame is drawn by hand as well, as soon as it is there: never later than need be,
- * but a long frame is seen as a stutter. */
 static volatile uint32_t _field __uncached;         /* vblanks counted here */
 static volatile int32_t _wait[4] __uncached;         /* built frames waiting */
-static volatile uint32_t _due[SLOTS] __uncached;    /* field to draw them from */
+static volatile uint32_t _due[SLOTS] __uncached;    /* the vblank to show them at */
 static volatile int32_t _wait_n __uncached;
-static volatile int32_t _delay __uncached = 2;
+static volatile int32_t _delay __uncached;
 static volatile int32_t _early_run __uncached;
-/* (drawing CPU) frames ready early before the delay gets shorter; at delay 0: on
- * time since the last late one, late ones in a row, all since it got there */
-static int32_t _early_need, _steady, _in_row, _at_zero;
-static volatile int32_t _by_hand __uncached; /* VDP1 was started by hand in this field */
 static volatile uint8_t _plock __uncached;
 volatile uint32_t video_late __uncached, video_skipped __uncached;
-volatile uint32_t video_delay_min __uncached;   /* set before video_game_begin */
-volatile uint32_t video_low_lag __uncached;     /* the same */
-#define DELAY_MIN    ((int32_t)video_delay_min)
-#define DELAY_START  1
-#define DELAY_MAX    2
-#define EARLY_RUN    120             /* 2 s */
-#define EARLY_MOST   3840            /* 64 s */
-#define LATE_APART   600             /* 10 s */
+
+/* VDP1's two pictures change only when told to (see "From a frame to the screen") */
+#define BACK_FIRST    16              /* frames ready early before the delay is 0 again: this many, */
+#define BACK_MOST     480             /* then 48, 112, 240, 480 */
+#define BACK_GOOD     120             /* on time that long at delay 0: the first number again */
+static volatile int32_t _back __uncached;      /* the picture (0, 1) that VDP1 draws into */
+static volatile int32_t _swap __uncached;      /* a change was asked for: nothing can be drawn yet (vblanks) */
+static volatile int32_t _wiping __uncached;    /* VDP1 was started, only to wipe */
+static volatile int32_t _shown_now __uncached;  /* in this vblank: a new picture came */
+static volatile int32_t _back_need __uncached, _on_time __uncached, _stuck __uncached;
+static struct { int16_t x0, y0, x1, y1; } _dirty[2] __uncached;   /* where sprites are in them (y1 < 0: nowhere) */
 
 static inline void
 _lock(void)
@@ -614,18 +588,24 @@ video_game_begin(void)
         for (c = 0; c < SLOTS; c++)
                 _map_sig[c].valid = 0;
         _buf_slot = -1;
-        _linked = _drawn = _pending = _shown = -1;
+        _pending = _shown = -1;
         _wait_n = 0;
-        _delay = video_low_lag ? 0 : DELAY_START;   /* (the start is the heaviest part of most games) */
+        _delay = 0;
         _early_run = 0;
-        _early_need = EARLY_RUN;
-        _steady = _in_row = _at_zero = 0;
-        _by_hand = 0;
         _plock = 0;
         video_late = video_skipped = 0;
         _building = -1;
         _clip_shown = 0;
-        VDP1_REG16(0x04) = 0x0002;      /* PTMR: draw at each frame change */
+        for (c = 0; c < 2; c++) {
+                _dirty[c].x0 = _dirty[c].y0 = 0;
+                _dirty[c].x1 = _wide ? 639 : 263;
+                _dirty[c].y1 = 239;
+        }
+        _back = _wiping = _shown_now = _on_time = _stuck = 0;
+        _back_need = BACK_FIRST;
+        VDP1_REG16(0x04) = 0x0000;      /* PTMR: draw when told to */
+        VDP1_REG16(0x02) = 0x0003;      /* FBCR: change when told to: once now */
+        _swap = 2;
         _game = 1;
         VDP2_REG16(0x020) = 0x0003;                  /* BGON: NBG0 + NBG1 */
 }
@@ -635,6 +615,7 @@ video_game_end(void)
 {
         _game = 0;
         *(volatile uint16_t *)VDP1_VRAM(V1_JUMP + 2) = V1_EMPTY >> 3;
+        VDP1_REG16(0x02) = 0x0000;              /* FBCR: automatic change + erase */
         VDP1_REG16(0x04) = 0x0002;              /* PTMR: draw at each frame change */
         VDP2_REG16(0x020) = 0x0002;                  /* BGON: NBG1 only */
         *(volatile uint16_t *)BACK_SCREEN = 0;
@@ -735,11 +716,11 @@ video_slot_free(void)
 static int32_t
 _pick_slot(void)
 {
-        int32_t l, p, s, i, k, found = -1;
+        int32_t p, s, i, k, found = -1;
         _lock();
-        l = _linked; p = _pending; s = _shown;
+        p = _pending; s = _shown;
         for (i = 0; i < SLOTS; i++) {
-                if (i == l || i == p || i == s)
+                if (i == p || i == s)
                         continue;
                 for (k = 0; k < _wait_n; k++)
                         if (_wait[k] == i)
@@ -765,7 +746,6 @@ static uint16_t _rowp[4][30][4] __aligned(4), _rowp2[4][30][4] __aligned(4);
  * page | colour set << 8. */
 static uint32_t _rowm[4][30], _rowm2[4][30];
 static int _m2frame;                    /* some row has such columns */
-static uint8_t _sig_m2[SLOTS];          /* the slot's map was drawn with some */
 static uint8_t _rowseen2[4][30];
 /* lines drawn from the second map's row (a run of lines that fits neither
  * map takes the row over from a single line: a row shown three ways in one
@@ -805,7 +785,6 @@ _draw_row(uint16_t *d, const uint8_t *nt, int row, const uint16_t *pages,
 {
         const uint8_t *t = nt + row * 32;
         const uint8_t *at = nt + 0x3C0 + (row >> 2) * 8;
-#ifndef PPU_NO_M2
         if (m) {
                 const int ash = (row & 2) << 1;
                 int col;
@@ -817,25 +796,30 @@ _draw_row(uint16_t *d, const uint8_t *nt, int row, const uint16_t *pages,
                 }
                 return;
         }
-#endif
         {
+                /* a tile's cell = its number + where its quarter of the table is, less
+                 * the quarter's own 64 k: one look-up and one addition a tile */
                 const uint32_t pt[4] = {
-                        (uint32_t)pages[0] << 6, (uint32_t)pages[1] << 6,
-                        (uint32_t)pages[2] << 6, (uint32_t)pages[3] << 6
+                        (uint32_t)pages[0] << 6, ((uint32_t)pages[1] << 6) - 64u,
+                        ((uint32_t)pages[2] << 6) - 128u, ((uint32_t)pages[3] << 6) - 192u
                 };
                 const int bot = row & 2;
                 int g;
                 (void)alt; (void)m;
+#define CELL(k, pal) do { \
+                const uint32_t t_ = t[k]; \
+                d[k] = (uint16_t)(t_ + *(const uint32_t *)((const char *)pt + ((t_ >> 4) & 12u)) + (pal)); \
+        } while (0)
                 for (g = 0; g < 8; g++, t += 4, d += 4) {
                         const uint32_t a = bot ? (uint32_t)(at[g] >> 4) : (uint32_t)at[g];
                         const uint32_t pal0 = (a & 3u) << 12;
-                        const uint32_t pal1 = ((a >> 2) & 3u) << 12;
-                        const uint32_t t0 = t[0], t1 = t[1], t2 = t[2], t3 = t[3];
-                        d[0] = (uint16_t)(pal0 | (pt[t0 >> 6] + (t0 & 63u)));
-                        d[1] = (uint16_t)(pal0 | (pt[t1 >> 6] + (t1 & 63u)));
-                        d[2] = (uint16_t)(pal1 | (pt[t2 >> 6] + (t2 & 63u)));
-                        d[3] = (uint16_t)(pal1 | (pt[t3 >> 6] + (t3 & 63u)));
+                        const uint32_t pal1 = (a & 12u) << 10;
+                        CELL(0, pal0);
+                        CELL(1, pal0);
+                        CELL(2, pal1);
+                        CELL(3, pal1);
                 }
+#undef CELL
         }
 }
 
@@ -850,13 +834,8 @@ _draw_row_v(volatile uint16_t *d, const uint8_t *nt, int row, const uint16_t *pa
         for (col = 0; col < 32; col++) {
                 const uint32_t tile = t[col];
                 const uint32_t pal = (at[col >> 2] >> (ash | (col & 2))) & 3;
-#ifdef PPU_NO_M2
-                (void)alt; (void)m;
-                d[col] = PNDS(pal, pages[tile >> 6], tile & 63);
-#else
                 const uint16_t *pg = ((m >> col) & 1) ? alt : pages;
                 d[col] = PNDS(pal, pg[tile >> 6], tile & 63);
-#endif
         }
 }
 
@@ -1108,7 +1087,6 @@ _build_map(int32_t s, const ppu_frame_t *f, const ppu_line_state_t *ls)
         _map_sig[s].ntmix = _ntmix;
         _buf_slot = (_ntmix || _m2frame) ? -1 : s;
         _buf_ver = f->ciram_ver;
-        _sig_m2[s] = (uint8_t)_m2frame;
         scu_dma_transfer_wait(1);
 }
 
@@ -1184,13 +1162,8 @@ _colours(int32_t s, const ppu_frame_t *f, slot_state_t *st)
 static inline int
 _row_fits(int q, int row, const uint16_t *p, const uint16_t *a, uint32_t m)
 {
-#ifdef PPU_NO_M2
-        (void)a; (void)m;
-        return !_rowseen[q][row] || _eq4(_rowp[q][row], p);
-#else
         return !_rowseen[q][row] || (_eq4(_rowp[q][row], p) &&
             _rowm[q][row] == m && (!m || _eq4(_rowa[q][row], a)));
-#endif
 }
 
 static inline void
@@ -1199,26 +1172,17 @@ _row_take(int q, int row, const uint16_t *p, const uint16_t *a, uint32_t m)
         if (!_rowseen[q][row]) {
                 _rowseen[q][row] = 1;
                 _cp4(_rowp[q][row], p);
-#ifdef PPU_NO_M2
-                (void)a; (void)m;
-#else
                 if (m)
                         _cp4(_rowa[q][row], a);
                 _rowm[q][row] = m;
-#endif
         }
 }
 
 static inline int
 _row_fits2(int q, int row, const uint16_t *p, const uint16_t *a, uint32_t m)
 {
-#ifdef PPU_NO_M2
-        (void)a; (void)m;
-        return !_rowseen2[q][row] || _eq4(_rowp2[q][row], p);
-#else
         return !_rowseen2[q][row] || (_eq4(_rowp2[q][row], p) &&
             _rowm2[q][row] == m && (!m || _eq4(_rowa2[q][row], a)));
-#endif
 }
 
 static inline void
@@ -1227,13 +1191,9 @@ _row_take2(int q, int row, const uint16_t *p, const uint16_t *a, uint32_t m)
         if (!_rowseen2[q][row]) {
                 _rowseen2[q][row] = 1;
                 _cp4(_rowp2[q][row], p);
-#ifdef PPU_NO_M2
-                (void)a; (void)m;
-#else
                 if (m)
                         _cp4(_rowa2[q][row], a);
                 _rowm2[q][row] = m;
-#endif
                 _has_alt = 1;
         }
 }
@@ -1257,12 +1217,10 @@ _row_pages(const ppu_frame_t *f, const ppu_line_state_t *bg)
                 for (row = 0; row < 30; row++)
                         _rown[q][row] = _rown2[q][row] = bg->nt_phys[q];
         _ntmix = 0;
-#ifndef PPU_NO_M2
         if (f->m2_count || _m2frame) {
                 memset(_rowm, 0, sizeof _rowm);
                 memset(_rowm2, 0, sizeof _rowm2);
         }
-#endif
         _m2frame = 0;
         _has_alt = 0;
         for (line = 0; line < 240; line++) {
@@ -1330,7 +1288,6 @@ _row_pages(const ppu_frame_t *f, const ppu_line_state_t *bg)
                         uint16_t a[4] __aligned(4) = { 0, 0, 0, 0 };
                         const uint32_t m0 = f->m2_count ? LS_FE(l, 0) : 0u;
                         const uint32_t m1 = f->m2_count ? LS_FE(l, 1) : 0u;
-#ifndef PPU_NO_M2
                         if (m0 | m1) {          /* MMC2/4 */
                                 const int bs = (l->ctrl & 0x10) ? 4 : 0;
                                 const uint8_t *const *alt = f->m2[l->mset & 7][bs >> 2][l->mset >> 7];
@@ -1338,7 +1295,6 @@ _row_pages(const ppu_frame_t *f, const ppu_line_state_t *bg)
                                         a[i] = (uint16_t)(_need_page_bg(alt[i]) | set);
                                 _m2frame = 1;
                         }
-#endif
                         const uint8_t ph = l->nt_phys[q], ph1 = l->nt_phys[q ^ 1];
                         const int fit1 = _row_fits(q, row, p, a, m0) &&
                                          (!_rowseen[q][row] || _rown[q][row] == ph) &&
@@ -1692,50 +1648,82 @@ _scan_line(void)
         return VDP2_REG16(0x00A) & 0x1FFu;           /* VCNT */
 }
 
-/* Can VDP1 wipe its picture and draw slot s before the next vblank? It must
- * be done with what it drew at the field's start. */
-static int
-_time_to_draw(int32_t s)
+/* VDP1: wipe this rectangle, then the list at `to` */
+static void
+_wipe_then(int x0, int y0, int x1, int y1, uint32_t to)
 {
-        const int32_t l = _linked;
-        uint32_t need = _slot[s].lines + 6u, at, k;
-
-        if (l >= 0 && _slot[l].y1 >= 0)              /* (1.2 clocks a pixel, 10 more a line) */
-                need += (uint32_t)(_slot[l].y1 - _slot[l].y0 + 1) *
-                    (uint32_t)(_slot[l].x1 - _slot[l].x0 + 10) / 1400u + 1u;
-        at = _scan_line();
-        for (k = 0; k < 20000u && at >= 240u; k++)   /* (just after the vblank: let it draw) */
-                at = _scan_line();
-        for (; at < 16u && !(VDP1_REG16(0x10) & 2); at = _scan_line()) {
-        }
-        return at + need < 240u && (VDP1_REG16(0x10) & 2);   /* EDSR: CEF, the list's end was read */
+        volatile uint16_t *c = (volatile uint16_t *)VDP1_VRAM(V1_WIPE);
+        c[1] = (uint16_t)(to >> 3);
+        c[6] = c[12] = (uint16_t)x0;                 /* A, D: left */
+        c[8] = c[10] = (uint16_t)x1;                 /* B, C: right */
+        c[7] = c[9] = (uint16_t)y0;                  /* A, B: top */
+        c[11] = c[13] = (uint16_t)y1;                /* C, D: bottom */
 }
 
-/* Slot b on screen from the next vblank on (called with the lock held) */
-static void
-_draw_now(int32_t b)
-{
-        const int32_t l = _linked;
-        uint32_t to = V1_LIST(b);
+/* ------------------------------------------------------------------------ */
+/* From a frame to the screen                                               */
+/* VDP1's two pictures change only when they are told to, so a list is drawn once, into the
+ * one that is not on the screen, and stays there until it is shown:
+ *   vblank starts      is the frame drawn (_show_if_done)? Then VDP2 gets its map, scroll table and
+ *                      colours, and VDP1's pictures change as the vblank ends. If not, it is
+ *                      asked once more near the vblank's end (video_vblank_end).
+ *   two lines later    (video_draw_next) the old sprites are wiped from the picture that is free now,
+ *                      so that this costs no time later; or a frame that waits is drawn at once.
+ *   frame built        its list is drawn (video_publish_at).
+ * One frame is drawn ahead at most. _due: the vblank a frame is for: the one after the field it
+ * started in, + _delay, 0 or 1. If one comes too late the delay is 1 from then on: that
+ * picture stays for one field more, and nothing else happens. When BACK_FIRST frames in a row were
+ * ready a field early it gets 0 again (one frame is left out); each time that did not
+ * last, more of them are asked for. */
 
-        if (_pending >= 0)
-                video_skipped = video_skipped + 1;   /* (the delay just got shorter) */
-        if (l >= 0 && _slot[l].y1 >= 0) {
-                volatile uint16_t *c = (volatile uint16_t *)VDP1_VRAM(V1_WIPE);
-                c[1] = (uint16_t)(to >> 3);
-                c[6] = c[12] = (uint16_t)_slot[l].x0;        /* A, D: left */
-                c[8] = c[10] = (uint16_t)_slot[l].x1;        /* B, C: right */
-                c[7] = c[9] = (uint16_t)_slot[l].y0;         /* A, B: top */
-                c[11] = c[13] = (uint16_t)_slot[l].y1;       /* C, D: bottom */
+/* start VDP1 in the picture that is not shown: what is there goes, then the list (lock held) */
+static void
+_v1_go(uint32_t to)
+{
+        const int32_t b = _back;
+        int k;
+
+        if (_dirty[b].y1 >= 0) {
+                _wipe_then(_dirty[b].x0, _dirty[b].y0, _dirty[b].x1, _dirty[b].y1, to);
+                _dirty[b].y1 = -1;
                 to = V1_WIPE;
         }
         *(volatile uint16_t *)VDP1_VRAM(V1_JUMP + 2) = (uint16_t)(to >> 3);
         (void)*(volatile uint16_t *)VDP1_VRAM(V1_JUMP + 2);  /* (written before VDP1 starts) */
         VDP1_REG16(0x04) = 0x0001;                   /* PTMR: draw now */
-        _linked = b;
-        _pending = b;
-        _drawn = b;
-        _by_hand = 1;
+        for (k = 0; k < 8; k++)                      /* (EDSR still says "done" for a moment) */
+                (void)VDP1_REG16(0x10);
+}
+
+/* the next thing for VDP1, which is idle: draw a frame, or wipe (lock held) */
+static void
+_v1_next(void)
+{
+        if (_swap || _pending >= 0)
+                return;
+        if (_wait_n > 0) {
+                int32_t h, k;
+                for (;;) {
+                        h = _wait[0];
+                        for (k = 1; k < _wait_n; k++)
+                                _wait[k - 1] = _wait[k];
+                        _wait_n = _wait_n - 1;
+                        /* (the one after it is for the next vblank too, or was: this one is left out) */
+                        if (_wait_n == 0 || (int32_t)(_due[_wait[0]] - (_field + 1u)) > 0)
+                                break;
+                        video_skipped = video_skipped + 1;
+                }
+                _v1_go(V1_LIST(h));
+                _dirty[_back].x0 = _slot[h].x0;
+                _dirty[_back].y0 = _slot[h].y0;
+                _dirty[_back].x1 = _slot[h].x1;
+                _dirty[_back].y1 = _slot[h].y1;
+                _pending = h;
+                _wiping = 0;
+        } else if (_dirty[_back].y1 >= 0) {
+                _v1_go(V1_EMPTY);
+                _wiping = 1;
+        }
 }
 
 volatile uint32_t video_no_slot;
@@ -1743,90 +1731,160 @@ void
 video_publish_at(uint32_t field)
 {
         const int32_t b = _building;
-        const uint32_t f0 = _field;
-        int32_t k, now = 0;
+        const uint32_t at = _scan_line();
+        uint32_t k;
+        int prompt;
 
         if (b < 0)
                 return;
-        /* k: fields from now to the one this frame is due in. Only a frame due in
-         * this very field is drawn by hand: at delay 0 all of them; later on one
-         * that would else be late. With time for that a field early, it could
-         * have done with a shorter delay. */
-        k = (int32_t)(field + (uint32_t)_delay - f0);
-        if (video_low_lag)
-                now = k <= 0 && _time_to_draw(b);
-        else if (k == 0 || (k == 1 && _delay > DELAY_MIN))
-                now = _wait_n == 0 && _time_to_draw(b);
-        _lock();
-        if (_field != f0)                            /* (a vblank has passed meanwhile) */
-                now = 0;
-        k = (int32_t)(field + (uint32_t)_delay - _field);
-        if (video_low_lag) {
-                if (k < 0 || (k == 0 && !now))
-                        video_late = video_late + 1;
-                _due[b] = field;
-                if (now) {                   /* (older ones still waiting: too late for them) */
-                        video_skipped = video_skipped + (uint32_t)_wait_n;
-                        _wait_n = 0;
-                        _draw_now(b);
-                } else {
-                        _wait[_wait_n] = b;
-                        _wait_n = _wait_n + 1;
-                }
-                _building = -1;
+        for (k = 0; ; k++) {
+                int n;
+                _lock();
+                if (_swap || _pending >= 0 || !_wiping || (VDP1_REG16(0x10) & 2) || k > 4000u)
+                        break;                       /* (a wipe under way: its end first) */
                 _unlock();
-                return;
+                for (n = 0; n < 40; n++)
+                        __asm__ volatile ("nop");
         }
-        if (k < 0 || (k == 0 && !now)) {
-                if (_delay == 0) {
-                        /* One long frame (a screen that loads) is shown late and the
-                         * next ones are on time again: a longer delay would cost the
-                         * same, one frame shown twice and one left out. Only when it
-                         * happens again and again, or many in a row, is it worth it. */
-                        if (_steady >= LATE_APART)
-                                _in_row = 0;
-                        else if (_steady >= 8)
-                                _in_row++;   /* (one by one: the third) */
-                        if (++_in_row > 4) {
-                                _delay = 1;
-                                if (_at_zero >= 4 * _early_need)
-                                        _early_need = EARLY_RUN;
-                                else if (_early_need < EARLY_MOST)
-                                        _early_need *= 2;
-                        }
-                } else if (_delay < DELAY_MAX) {
-                        _delay = _delay + 1;
-                }
-                _steady = 0;
-                video_late = video_late + 1;
-                _early_run = 0;
-                now = 0;
-        } else if (_delay > DELAY_MIN && (k > 1 || (k == 1 && now))) {
-                _early_run = _early_run + 1;
-                if (_early_run >= (_delay > 1 ? EARLY_RUN : _early_need)) {
-                        _delay = _delay - 1;
-                        _early_run = 0;
-                        _steady = LATE_APART;
-                        _at_zero = 0;
-                }
-        } else {
-                _early_run = 0;
-                _steady++;
-                _at_zero++;
-        }
-        _due[b] = field + (uint32_t)_delay;
-        if (now && _due[b] == _field) {
-                _draw_now(b);
-        } else {
-                _wait[_wait_n] = b;
-                _wait_n = _wait_n + 1;
-        }
+        /* in time for a delay of 0? */
+        prompt = _field == field && (at >= 240u || at + _slot[b].lines < 238u);
         _building = -1;
+        if (_delay > 0) {
+                _early_run = prompt ? _early_run + 1 : 0;
+                if (_early_run >= _back_need) {
+                        /* back to 0: the frame before is for the next vblank, the one after this one for the vblank after */
+                        _delay = 0;
+                        _early_run = 0;
+                        _on_time = 0;
+                        _back_need = _back_need * 2 + 16 < BACK_MOST ? _back_need * 2 + 16 : BACK_MOST;
+                        video_skipped = video_skipped + 1;
+                        _unlock();
+                        return;
+                }
+        }
+        _due[b] = field + 1u + (uint32_t)_delay;
+        _wait[_wait_n] = b;
+        _wait_n = _wait_n + 1;
+        _v1_next();
         _unlock();
 }
 
 /* ------------------------------------------------------------------------ */
 /* VBLANK-IN                                                                */
+
+/* VDP2 (and the colours) to the frame that VDP1's picture on the screen is of */
+static void
+_show_pending(void)
+{
+        const int32_t s = _pending;
+        const slot_state_t *st = &_slot[s];
+        volatile uint16_t *cram = (volatile uint16_t *)VDP2_CRAM_MODE_0_OFFSET(0, 0, 0);
+        const uint32_t ls = LSTAB(s);
+        const uint16_t mp = (uint16_t)(MAP_REG(s) | (MAP_REG(s) << 8));
+        const uint16_t ap = (uint16_t)(ALT_REG(s) | (ALT_REG(s) << 8));
+        int p, i;
+
+        {
+                const volatile uint16_t *c = SLOT_COL(s);
+                for (p = 0; p < st->sets * 4; p++) {
+                        /* (full width: 7 bits of colour, so sets 2 and 3 are behind 0 and 1) */
+                        const int sp = SPR_CRAM + (_hires ? (p & 7) * 16 + (p >> 3) * 4 : p * 16);
+                        for (i = 1; i < 4; i++) {
+                                cram[p * 16 + i] = c[i];
+                                cram[sp + i] = c[16 + i];
+                        }
+                        c += (p & 3) == 3 ? 20 : 4;     /* (the next palette, set) */
+                }
+        }
+        if (!_alarm) {
+                *(volatile uint16_t *)BACK_SCREEN = st->back;
+                _back_from(st->back_tab ? BACK_TAB(s) : BACK_SCREEN, st->back_tab);
+        }
+        VDP2_REG16(0x040) = mp;                       /* MPABN0 */
+        VDP2_REG16(0x042) = ap;                       /* MPCDN0: second map */
+        VDP2_REG16(0x0A0) = (uint16_t)((ls >> 17) & 7);   /* LSTA0U */
+        VDP2_REG16(0x0A2) = (uint16_t)((ls >> 1) & 0xFFFF);
+        if (st->left_clip != _clip_shown) {
+                if (_wide) {
+                        /* window 0 grows over NES x 0-7: NBG0 and
+                         * sprites hidden there (the back screen,
+                         * the NES backdrop colour, shows) */
+                        /* (window 0) */
+                        VDP2_REG16(0x0D0) = (st->left_clip & 1) ? 0x0002 : 0; /* WCTLA: NBG0 W0 */
+                        VDP2_REG16(0x0D4) = (st->left_clip & 2) ? 0x0200 : 0; /* WCTLC: sprite W0 */
+                } else {
+                        _text_column(4, st->left_clip ? 1 : ' ');
+                }
+                _clip_shown = st->left_clip;
+        }
+        _shown = s;
+        _pending = -1;
+        video_flips++;
+}
+
+/* The frame that VDP1 has drawn, on the screen as this vblank ends, if it is due and done (lock held) */
+static void
+_show_if_done(void)
+{
+        const int32_t s = _pending;
+        int32_t k;
+
+        if (s < 0 || (int32_t)(_due[s] - _field) > 0)
+                return;
+        if (!(VDP1_REG16(0x10) & 2) && _stuck < 6)       /* EDSR: CEF, the list's end was read */
+                return;
+        _stuck = 0;
+        if (_due[s] != _field) {                     /* late */
+                video_late = video_late + 1;
+                _early_run = 0;
+                if (_delay == 0) {
+                        _delay = 1;
+                        for (k = 0; k < _wait_n; k++)
+                                _due[_wait[k]] = _due[_wait[k]] + 1u;
+                }
+        } else if (_delay == 0 && ++_on_time >= BACK_GOOD) {
+                _back_need = BACK_FIRST;
+        }
+        _show_pending();
+        VDP1_REG16(0x02) = 0x0003;                   /* FBCR: change, once, as the vblank ends */
+        _back = _back ^ 1;
+        _swap = 1;
+        _shown_now = 1;
+}
+
+/* Master, near the end of the vblank (and early enough for the change): a frame that was not
+ * quite done as it started may be now. */
+void
+video_vblank_end(void)
+{
+        if (!_game || _shown_now || !_lock_vblank())
+                return;
+        _show_if_done();
+        _unlock();
+}
+
+/* Master, some lines into the vblank's end and after it. 0: still in the vblank, call again. */
+int
+video_draw_next(void)
+{
+        uint32_t n;
+        if (!_game)
+                return 1;
+        if (VDP2_REG16(0x004) & 8)                   /* TVSTAT: VBLANK */
+                return 0;
+        /* VDP1's pictures change at the first horizontal blank after the flag goes out, not with it:
+         * a list started before that would be drawn into the picture on the screen */
+        for (n = 0; n < 400u && _scan_line() < 2u; n++) {
+        }
+        if (!_lock_vblank())
+                return 1;
+        if (_swap) {
+                _swap = 0;
+                _v1_next();
+        }
+        _unlock();
+        return 1;
+}
 
 void
 video_vblank(void)
@@ -1837,85 +1895,16 @@ video_vblank(void)
         if (!_lock_vblank())
                 return;
 
-        /* VDP1 draws by itself again at the field's start: the same list, until
-         * a newer one is there (its frame buffers change every field) */
-        if (_by_hand) {
-                _by_hand = 0;
-                *(volatile uint16_t *)VDP1_VRAM(V1_JUMP + 2) = (uint16_t)(V1_LIST(_linked) >> 3);
-                VDP1_REG16(0x04) = 0x0002;
+        /* (video_draw_next did not come since the last vblank: never, but for a long
+         * interrupt. At a game's start the first change is still to come: 2) */
+        if (_swap) {
+                _swap = _swap - 1;
+                _v1_next();
         }
-
-        /* The frame VDP1 drew during the last field is now on screen: switch
-         * VDP2 to the same frame. */
-        if (_pending >= 0) {
-                const int32_t s = _pending;
-                const slot_state_t *st = &_slot[s];
-                volatile uint16_t *cram = (volatile uint16_t *)VDP2_CRAM_MODE_0_OFFSET(0, 0, 0);
-                const uint32_t ls = LSTAB(s);
-                const uint16_t mp = (uint16_t)(MAP_REG(s) | (MAP_REG(s) << 8));
-                const uint16_t ap = (uint16_t)(ALT_REG(s) | (ALT_REG(s) << 8));
-                int p, i;
-
-                {
-                        const volatile uint16_t *c = SLOT_COL(s);
-                        for (p = 0; p < st->sets * 4; p++) {
-                                /* (full width: 7 bits of colour, so sets 2 and 3 are behind 0 and 1) */
-                                const int sp = SPR_CRAM + (_hires ? (p & 7) * 16 + (p >> 3) * 4 : p * 16);
-                                for (i = 1; i < 4; i++) {
-                                        cram[p * 16 + i] = c[i];
-                                        cram[sp + i] = c[16 + i];
-                                }
-                                c += (p & 3) == 3 ? 20 : 4;     /* (the next palette, set) */
-                        }
-                }
-                if (!_alarm) {
-                        *(volatile uint16_t *)BACK_SCREEN = st->back;
-                        _back_from(st->back_tab ? BACK_TAB(s) : BACK_SCREEN, st->back_tab);
-                }
-                VDP2_REG16(0x040) = mp;                       /* MPABN0 */
-                VDP2_REG16(0x042) = ap;                       /* MPCDN0: second map */
-                VDP2_REG16(0x0A0) = (uint16_t)((ls >> 17) & 7);   /* LSTA0U */
-                VDP2_REG16(0x0A2) = (uint16_t)((ls >> 1) & 0xFFFF);
-                if (st->left_clip != _clip_shown) {
-                        if (_wide) {
-                                /* window 0 grows over NES x 0-7: NBG0 and
-                                 * sprites hidden there (the back screen,
-                                 * the NES backdrop colour, shows) */
-                                /* (window 0) */
-                                VDP2_REG16(0x0D0) = (st->left_clip & 1) ? 0x0002 : 0; /* WCTLA: NBG0 W0 */
-                                VDP2_REG16(0x0D4) = (st->left_clip & 2) ? 0x0200 : 0; /* WCTLC: sprite W0 */
-                        } else {
-                                _text_column(4, st->left_clip ? 1 : ' ');
-                        }
-                        _clip_shown = st->left_clip;
-                }
-                _shown = s;
-                _pending = -1;
-                video_flips++;
-        }
-
-        /* Link the next due frame now (during VBlank, before VDP1 starts
-         * drawing at VBLANK-OUT) and mark it _pending so VDP2 switches to
-         * the exact same slot at the next VBlank. */
-        if (_wait_n > 0 && (int32_t)(_due[_wait[0]] - _field) <= 0) {
-                int32_t h;
-                for (;;) {
-                        int k;
-                        h = _wait[0];
-                        for (k = 1; k < _wait_n; k++)
-                                _wait[k - 1] = _wait[k];
-                        _wait_n = _wait_n - 1;
-                        if (_wait_n > 0 && (int32_t)(_due[_wait[0]] - _field) <= 0) {
-                                video_skipped = video_skipped + 1;
-                                continue;
-                        }
-                        break;
-                }
-                *(volatile uint16_t *)VDP1_VRAM(V1_JUMP + 2) = (uint16_t)(V1_LIST(h) >> 3);
-                _linked = h;
-                _pending = h;
-                _drawn = h;
-        }
+        _shown_now = 0;
+        if (_pending >= 0 && !(VDP1_REG16(0x10) & 2))
+                _stuck = _stuck + 1;
+        _show_if_done();
         _unlock();
         if (_hires)
                 _pages_again();

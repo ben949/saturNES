@@ -3,31 +3,25 @@
  *
  * CPU split:
  *   master SH-2  6502 emulation, PPU bookkeeping, input, display control
- *   slave SH-2   draws each finished frame from its snapshot (src/ppu.h)
+ *   slave SH-2   makes each picture for the video chips from the frame's snapshot
+ *                (video.c), and turns the NES's sound registers into the sound
+ *                chip's (snd/snd_logic.c)
  *
- * Frame pipeline (driven by hardware events, so frames reach the screen at
- * an even rate regardless of what the master is doing):
- *   1. At the start of NES vblank the master has a complete snapshot of the
- *      frame; it hands the snapshot to the slave and keeps emulating.
- *   2. The slave draws the frame into a work-RAM framebuffer (one byte per
- *      pixel), then starts an SCU DMA that copies it and its fine-X table into
- *      a free VDP2 bitmap bank (3 banks: shown, ready, being filled).
- *   3. The DMA-end interrupt marks that bank ready.
- *   4. The vblank-in interrupt switches NBG0 to the newest ready bank by
- *      writing the VDP2 registers directly, and loads that frame's colours
- *      into CRAM 32-63. The line scroll table applies fine X and centres the
- *      256-pixel picture in the 320-pixel screen.
+ * A frame: the pads are read, the game's vblank code runs with them, then its
+ * picture. At the picture's end the master gives the snapshot (src/ppu.h) to the
+ * slave and goes on. The slave fills VDP2's map and VDP1's sprite list; the vblank
+ * interrupt shows them (video.c, "From a frame to the screen").
  *
- * Sound: the master logs APU register writes per frame (src/apu.h) and
- * queues each frame's log in sound RAM. The Saturn's sound CPU (68000) runs
- * snd/driver.c, which replays the logs in real time and plays the NES
- * channels on the sound chip's own voices (see snd/snd_shared.h). Neither
- * SH-2 computes any sound samples.
+ * Sound: the master logs the APU register writes of a frame (src/apu.h). The slave
+ * makes a list of writes to the sound chip from them, and the Saturn's sound CPU
+ * (68000, snd/driver.c) does those at the right moments. The NES's channels
+ * play on the sound chip's own voices (see snd/snd_shared.h).
  *
  * Boot shows a game list read from GAMES.PAK on the disc (tools/mkpack.py), with
  * the folders of roms/.
- * Battery RAM is saved to the Saturn's internal backup memory (so saves also
- * show in the system's own save manager) when the game is left, if it changed.
+ * Battery RAM is saved to a backup cartridge or the Saturn's internal backup memory
+ * (so saves also show in the system's own save manager) when the game is left, if
+ * it changed.
  * The same for what a disk game wrote to its disk.
  *
  * Controls (Saturn -> NES): B, C = A   A, X = B   Y, Z = Select
@@ -47,20 +41,19 @@
 #include "nes_palette.h"
 #include "ui.h"
 #include "save.h"
+#include "video.h"
+#include "snd/snd_shared.h"
+#include "snd/snd_driver.h"
+
 /* Code that runs rarely (start-up, menus, files, saves): compiled for size.
  * Not around anything a frame runs. */
 #define COLD_CODE _Pragma("GCC push_options") _Pragma("GCC optimize (\"Os\")")
 #define COLD_END  _Pragma("GCC pop_options")
-#include "video.h"
 
 #define SCREEN_W        320
 #define NES_COLS        256
-#define NES_LINES       240
 #define X_OFFSET        ((SCREEN_W - NES_COLS) / 2)
 
-
-#include "snd/snd_shared.h"
-#include "snd/snd_driver.h"
 #define SND_RAM(o)      ((volatile uint16_t *)(0x25A00000UL + (o)))
 #define SND_CTRL16(o)   (*SND_RAM(SND_CTRL + (o)))
 
@@ -315,11 +308,10 @@ __asm__(
 "6:     .long _saturnes_mreport\n");
 static uint16_t _snd_max;                        /* longest sound render, FRT ticks */
 static volatile uint32_t _st_master __uncached, _st_slave __uncached; /* % of a frame */
-static volatile uint32_t _st_dropped __uncached, _dropped __uncached;
+static volatile uint32_t _dropped __uncached;
 /* longest frame of the last second (FRT ticks): master's emulation, slave's
  * drawing; shown as % of a field */
 static volatile uint32_t _m_max __uncached, _s_max __uncached;
-static volatile uint32_t _dbg_stall __uncached;
 static uint32_t _m_wait;                  /* master time spent waiting for the slave */
 static uint16_t _frame_t0;                /* FRT ticks when this frame started */
 static volatile uint32_t _st_mmax __uncached, _st_smax __uncached;
@@ -335,11 +327,7 @@ static uint32_t _st_bg, _st_spr, _st_alt, _st_full, _st_snd;
 static volatile uint32_t _vblank_count __uncached;
 static volatile uint32_t _fps __uncached;          /* NES frames emulated per second */
 static volatile uint32_t _fps_shown __uncached;    /* new frames displayed per second */
-#if defined(AUTOTEST) && !defined(AUTO_NOSTATS)
-static volatile bool _show_fps __uncached = true;
-#else
 static volatile bool _show_fps __uncached = false;
-#endif
 static volatile bool _in_game __uncached = false;
 
 /* ---- Frame data ---- */
@@ -362,7 +350,6 @@ static volatile int32_t _snd_apu_pending __uncached;
  * master says yes when it is not in the middle of it). */
 static volatile int32_t _snd_owner __uncached;
 static volatile uint16_t _snd_head __uncached; /* frames queued for the sound CPU (slave) */
-static uint32_t _snd_waits_mark;
 static ppu_page_t _pool[POOL_PAGES];
 /* PRG ROMs up to 128 KB run from high work RAM (faster than low work RAM,
  * where the whole file is read) */
@@ -489,7 +476,7 @@ static uint8_t _pool_mem[POOL_AREA][PPU_PAGE_BYTES] __aligned(16);
 /* ---- Master-only ---- */
 static nes_t _nes;
 static int32_t _snap_w;            /* snapshot the master is filling */
-/* the display field each snapshot's emulation started in (even pacing) */
+/* the display field each snapshot's emulation started in */
 static volatile uint32_t _snap_field[NSNAP] __uncached;
 static uint32_t _frame_field;
 static smpc_peripheral_digital_t _pad[2];
@@ -513,7 +500,6 @@ _frt(void)
         const uint8_t h = FRT_FRCH;          /* reading H latches L */
         return (uint16_t)((h << 8) | FRT_FRCL);
 }
-
 
 /* Battery RAM and disks are written to backup memory when the game is left
  * (A+B+C+Start or Reset), never while it runs: a write stops the picture, for
@@ -592,7 +578,6 @@ _slave_entry(void)
                         break;
                 }
                 if (!video_slot_free()) {
-                        _dbg_stall = _dbg_stall + 1;
                         /* the last frame has not been taken yet (at most
                          * one field) */
                         _s_busy += (uint16_t)(_frt() - t0);
@@ -624,7 +609,6 @@ _slave_entry(void)
 
 /* ------------------------------------------------------------------------ */
 /* Master SH-2: interrupts and frame hand-off                               */
-
 
 /* ---- When the pads are read ----
  * The SMPC reads the pads once a field, after an INTBACK command. Sent in the
@@ -695,19 +679,54 @@ _pad_issue(void)
 #define FRT_TOCR     (*(volatile uint8_t *)0xFFFFFE17UL)
 #define FRT_OCA      0x08                    /* compare A: enable (TIER), flag (FTCSR) */
 
-static void __interrupt_handler
-_pad_send(void)
+/* What the timer does in a field, one after the other: the pads (_pad_early), then
+ * video.c's two moments. In FRT ticks after the vblank's start (53 a line;
+ * the vblank has 23 lines, 73 in PAL). */
+#define LOW_END    800                  /* line 15: video_vblank_end */
+#define LOW_END_BY 960                  /* line 18: too late for it */
+#define LOW_DRAW   1370                 /* two lines after the vblank: video_draw_next */
+static uint16_t _tick_from;             /* the vblank's start */
+static uint8_t _tick_next;              /* 0 the pads, 1 video_vblank_end, 2 video_draw_next */
+
+static void
+_tick_at(uint16_t at)
 {
-        FRT_TIER = (uint8_t)(FRT_TIER & ~FRT_OCA);           /* once a field */
+        const uint16_t now = _frt();
+        if ((int16_t)(at - now) < 6)         /* (already past: soon, not after the counter's next round) */
+                at = (uint16_t)(now + 6);
+        FRT_TOCR = (uint8_t)(FRT_TOCR & ~0x10);      /* OCRA */
+        FRT_OCRH = (uint8_t)(at >> 8);
+        FRT_OCRL = (uint8_t)at;
         FRT_FTCSR = (uint8_t)(FRT_FTCSR & ~FRT_OCA);
-        _pad_issue();
+        FRT_TIER = (uint8_t)(FRT_TIER | FRT_OCA);
+}
+
+static void __interrupt_handler
+_tick(void)
+{
+        FRT_TIER = (uint8_t)(FRT_TIER & ~FRT_OCA);
+        FRT_FTCSR = (uint8_t)(FRT_FTCSR & ~FRT_OCA);
+        if (_tick_next == 0) {
+                _pad_issue();
+                if (_in_game) {
+                        _tick_next = 1;
+                        _tick_at((uint16_t)(_tick_from + LOW_END));
+                }
+        } else if (_tick_next == 1) {
+                if ((uint16_t)(_frt() - _tick_from) < LOW_END_BY)
+                        video_vblank_end();
+                _tick_next = 2;
+                _tick_at((uint16_t)(_tick_from + LOW_DRAW));
+        } else if (!video_draw_next()) {
+                _tick_at((uint16_t)(_frt() + 106));          /* (PAL: a longer vblank) */
+        }
 }
 
 /* at each vblank's start */
 static void
 _pad_vblank(void)
 {
-        const uint16_t now = _frt();
+        const uint16_t now = _tick_from;
         _pad_age = _pad_got ? (uint16_t)(now - _pad_at) : 0xFFFF;
         _pad_none = _pad_got ? 0 : (uint8_t)(_pad_none + 1);
         _pad_got = 0;
@@ -724,12 +743,11 @@ _pad_vblank(void)
                 _pad_none = 0;
         }
         if (_pad_early) {
-                const uint16_t at = (uint16_t)(now + PAD_WAIT);
-                FRT_TOCR = (uint8_t)(FRT_TOCR & ~0x10);      /* OCRA */
-                FRT_OCRH = (uint8_t)(at >> 8);
-                FRT_OCRL = (uint8_t)at;
-                FRT_FTCSR = (uint8_t)(FRT_FTCSR & ~FRT_OCA);
-                FRT_TIER = (uint8_t)(FRT_TIER | FRT_OCA);
+                _tick_next = 0;
+                _tick_at((uint16_t)(now + PAD_WAIT));
+        } else if (_in_game) {
+                _tick_next = 1;
+                _tick_at((uint16_t)(now + LOW_END));
         }
 }
 
@@ -837,6 +855,7 @@ _vblank_in_handler(void *work __unused)
         const uint8_t w = _m_where;
         _m_where = (uint8_t)(w | 8);         /* (8: in the vblank interrupt) */
         _vblank_count++;
+        _tick_from = _frt();
         video_vblank();
         _pad_vblank();
         _watchdog();
@@ -1573,8 +1592,6 @@ static uint32_t _names_at, _names_count; /* the save names in the pack */
 /* (low work RAM: high work RAM is full; used at boot and on game load only) */
 #define _sector         ((uint8_t *)LWRAM(0xFE000))      /* CD sector, 2048 */
 
-
-
 COLD_CODE
 static uint32_t
 _be32(const uint8_t *p)
@@ -1974,7 +1991,6 @@ _bup_free_blocks(void)
         return stat.free_blocks;
 }
 
-
 /* The game's save file, as it is, into buf; returns its length (0: none) */
 static uint32_t
 _save_read(const game_t *g, uint8_t *buf, uint32_t room)
@@ -2114,78 +2130,6 @@ _state_write_job(const game_t *g)
 
 static ui_target_t _screen;                            /* menu text */
 
-#ifdef AUTOTEST
-/* Scripted input for testing in emulators without working pads.
- * phase: 0 first menu, 1 in game, 2 back in the menu; t: vblanks into it. */
-static uint32_t _auto_phase, _auto_base;
-static uint16_t _auto_now;
-static void
-_auto_phase_set(uint32_t p)
-{
-        _auto_phase = p;
-        _auto_now = 0;
-        _auto_base = _vblank_count;
-}
-COLD_END
-#define BT(x) PERIPHERAL_DIGITAL_##x
-static const struct { uint8_t phase; uint16_t t, buttons; } _auto_script[] = {
-#ifndef AUTO_QUIT
-#define AUTO_QUIT 1100
-#endif
-#ifndef AUTO_GAME
-#define AUTO_GAME 2
-#endif
-#if AUTO_GAME >= 1
-        { 0, 60, BT(DOWN) }, { 0, 68, 0 },
-#endif
-#ifdef AUTO_SETSCREEN
-        { 0, 60, BT(X) }, { 0, 66, 0 }, { 0, 100, BT(DOWN) }, { 0, 104, 0 }, { 0, 3000, 0 },
-#endif
-#if AUTO_GAME >= 2
-        { 0, 90, BT(DOWN) }, { 0, 98, 0 },
-#endif
-#if AUTO_GAME >= 3
-        { 0, 100, BT(DOWN) }, { 0, 104, 0 },
-#endif
-#if AUTO_GAME >= 4
-        { 0, 108, BT(DOWN) }, { 0, 112, 0 },
-#endif
-#if AUTO_GAME >= 5
-        { 0, 114, BT(DOWN) }, { 0, 118, 0 },
-#endif
-        { 0, 120, BT(A) }, { 0, 128, 0 },
-#ifdef AUTO_MARIO1
-        { 1, 200, BT(START) }, { 1, 206, 0 }, { 1, 300, BT(RIGHT) }, { 1, 400, BT(RIGHT) | BT(A) },
-        { 1, 1500, 0 },
-#elif defined(AUTO_MARIO3)
-        { 1, 200, BT(START) }, { 1, 206, 0 }, { 1, 400, BT(START) }, { 1, 406, 0 },
-        { 1, 900, BT(RIGHT) }, { 1, 910, 0 }, { 1, 960, BT(UP) }, { 1, 970, 0 },
-        { 1, 1020, BT(A) }, { 1, 1026, 0 }, { 1, 1100, BT(A) }, { 1, 1106, 0 },
-        { 1, 1200, BT(A) }, { 1, 1206, 0 }, { 1, 1300, BT(RIGHT) },
-        { 1, 1340, BT(RIGHT) },
-#ifdef AUTO_STATE
-        { 1, 1400, BT(R) | BT(X) }, { 1, 1406, BT(RIGHT) },
-        { 1, 1480, BT(R) | BT(Y) }, { 1, 1486, BT(RIGHT) },
-#endif
-        { 1, 1500, 0 },
-#else
-        /* zelda: title, file screen, register a name, start */
-        { 1, 120, BT(START) }, { 1, 124, 0 }, { 1, 360, BT(START) }, { 1, 364, 0 },
-        { 1, 420, BT(B) }, { 1, 424, 0 }, { 1, 440, BT(B) }, { 1, 444, 0 },
-        { 1, 470, BT(Y) }, { 1, 474, 0 }, { 1, 520, BT(Y) }, { 1, 524, 0 },
-        { 1, 560, BT(Y) }, { 1, 564, 0 }, { 1, 600, BT(START) }, { 1, 604, 0 },
-        { 1, 800, BT(START) }, { 1, 804, 0 },
-#endif
-        { 1, AUTO_QUIT, BT(A) | BT(B) | BT(C) | BT(START) }, { 1, AUTO_QUIT + 10, 0 },
-        { 2, 120, BT(C) }, { 2, 128, 0 },
-#ifndef AUTO_NODEL
-        { 3, 120, BT(A) }, { 3, 128, 0 }, { 3, 240, BT(A) }, { 3, 248, 0 },
-        { 3, 360, BT(B) }, { 3, 368, 0 },
-#endif
-        { 9, 0, 0 }
-};
-#endif
-
 static uint16_t
 _buttons(void)
 {
@@ -2196,22 +2140,6 @@ _buttons(void)
         smpc_peripheral_digital_port(1, &_pad[0]);
         smpc_peripheral_digital_port(2, &_pad[1]);
         cpu_intc_mask_set(mask);
-#ifdef AUTOTEST
-        {
-                const uint32_t t = _vblank_count - _auto_base;
-                int i;
-                for (i = 0; _auto_script[i].phase != 9; i++) {
-                        if (_auto_script[i].phase == _auto_phase && _auto_script[i].t <= t)
-                                _auto_now = _auto_script[i].buttons;
-                }
-                for (i = 0; _auto_script[i].phase != 9; i++) {
-                        if (_auto_script[i].phase == _auto_phase && _auto_script[i].t > t)
-                                break;
-                }
-                _pad[0].previous.pressed.raw = _pad[0].pressed.raw;
-                _pad[0].pressed.raw = _auto_now;
-        }
-#endif
         return _pad[0].pressed.raw;
 }
 
@@ -2296,11 +2224,9 @@ _saves_screen(void);
 
 static struct {
         uint8_t wide;                    /* 1 "4:3": stretched to the full width; 0 "16:15": square pixels */
-        uint8_t low_lag;                 /* input delay: 0 normal (even pacing), 1 low (video_low_lag) */
-        uint8_t small_pool;              /* fewer tile pages, more code space (test) */
         uint8_t moved;                   /* the saves of the internal memory are here too */
 } _settings;
-#define SMALL_POOL 48
+#define SMALL_POOL 48                    /* tile pages with a big PRG ROM: more space for translated code */
 
 static void
 _settings_load(void)
@@ -2310,8 +2236,6 @@ _settings_load(void)
         uint32_t len;
 
         _settings.wide = 1;
-        _settings.low_lag = 0;
-        _settings.small_pool = 1;
         if (!_bup_where(SETTINGS_FILE, &dev, &len) || len != SETTINGS_BYTES ||
             bup_read(dev, SETTINGS_FILE, b) != BUP_OK)
                 return;
@@ -2320,12 +2244,9 @@ _settings_load(void)
                 return;
         /* Until SNSET3 "not stretched" was the default, and such a file was also written
          * without the player's choice (_bup_move): the new default holds for those. */
-        if (b[5] == '4') {
+        if (b[5] == '4')
                 _settings.wide = b[6] & 1;
-                _settings.low_lag = b[10] & 1;
-        }
         _settings.moved = b[9] & 1;             /* (0 in files from before that) */
-        _settings.small_pool = 1;               /* (no longer a setting) */
 }
 
 static bool
@@ -2342,9 +2263,9 @@ _settings_save(void)
         memcpy(_packed, "SNSET4", 6);
         _packed[6] = _settings.wide;
         _packed[7] = 1;
-        _packed[8] = _settings.small_pool;
+        _packed[8] = 1;
         _packed[9] = _settings.moved;
-        _packed[10] = _settings.low_lag;
+        _packed[10] = 1;                        /* (input delay "low", for versions that had that setting) */
         memset(&d, 0, sizeof(d));
         strncpy(d.filename, SETTINGS_FILE, 11);
         memcpy(d.comment, "saturNES", 8);
@@ -2410,49 +2331,25 @@ _bup_move(void)
         }
 }
 
-static uint8_t *
-_setting(int k)
-{
-        return k == 0 ? &_settings.wide : &_settings.low_lag;
-}
-
 static void
 _settings_screen(void)
 {
-        static const char *const label[2] = {
-                "screen", "input delay"
-        };
-        static const char *const value[2][2] = {
-                { "16:15", "4:3" },
-                { "normal", "low" },
-        };
-        static const uint8_t nvals[2] = { 2, 2 };
-        static const char *const help[2][2] = {
-                { "", "fills the screen" },
-                { "steady picture", "less delay, may stutter" },
-        };
+        static const char *const value[2] = { "16:15", "4:3" };
         uint16_t before = 0xFFFF;
-        uint32_t held = 0;
         bool redraw = true, changed = false;
         const char *message = NULL;
-        const int count = 2;
-        int cursor = 0, k;
 
         while (true) {
                 uint16_t now, press;
-                int mv;
 
                 if (redraw) {
                         ui_target_t *t = _canvas_clear();
                         ui_text(t, 2, 2, "settings");
-                        for (k = 0; k < count; k++) {
-                                ui_text(t, 2, 4 + k * 2, k == cursor ? ">" : " ");
-                                ui_text(t, 4, 4 + k * 2, label[k]);
-                                ui_text(t, 16, 4 + k * 2, "<");
-                                ui_text(t, 18, 4 + k * 2, value[k][*_setting(k)]);
-                                ui_text(t, 18 + (int)strlen(value[k][*_setting(k)]) + 1, 4 + k * 2, ">");
-                        }
-                        ui_text(t, 4, 9, help[cursor][*_setting(cursor)]);
+                        ui_text(t, 2, 4, "> screen      <");
+                        ui_text(t, 18, 4, value[_settings.wide]);
+                        ui_text(t, 18 + (int)strlen(value[_settings.wide]) + 1, 4, ">");
+                        if (_settings.wide)
+                                ui_text(t, 4, 9, "fills the screen");
                         if (message)
                                 ui_text(t, 2, 25, message);
                         ui_text(t, 2, 27, "b back");
@@ -2464,17 +2361,10 @@ _settings_screen(void)
                 press = now & ~before;
                 if (before == 0xFFFF)
                         press = 0;
-                mv = _menu_move(now, before == 0xFFFF ? now : before, &held);
                 before = now;
-                if (mv) {
-                        cursor = (cursor + mv + count) % count;
-                        redraw = true;
-                }
                 if (press & (PERIPHERAL_DIGITAL_LEFT | PERIPHERAL_DIGITAL_RIGHT |
                              PERIPHERAL_DIGITAL_A | PERIPHERAL_DIGITAL_C)) {
-                        const int step = (press & PERIPHERAL_DIGITAL_LEFT) ? -1 : 1;
-                        uint8_t *v = _setting(cursor);
-                        *v = (uint8_t)((*v + step + nvals[cursor]) % nvals[cursor]);
+                        _settings.wide ^= 1;
                         video_set_wide(_settings.wide);
                         changed = true;
                         message = NULL;
@@ -2510,9 +2400,6 @@ _saves_screen(void)
         uint32_t held = 0, page_held = 0;
         bool redraw = true, reread = true;
 
-#ifdef AUTOTEST
-        _auto_phase_set(3);
-#endif
         memset(&s, 0, sizeof(s));
         s.names = names;
         s.blocks = blocks;
@@ -2621,10 +2508,6 @@ _menu(const char *message)
         uint16_t before = 0xFFFF;
         uint32_t held = 0, page_held = 0;
         bool redraw = true;
-#ifdef AUTOTEST
-        static int runs;
-        _auto_phase_set(runs++ ? 2 : 0);
-#endif
 
         while (true) {
                 uint16_t now, press;
@@ -2770,12 +2653,6 @@ _handle_system_buttons(void)
                         _show_fps = !_show_fps;
                 lr_z = false;
         }
-#ifdef AUTO_LRZ
-        if (_auto_phase == 1 && _vblank_count - _auto_base == AUTO_LRZ) {
-                _jit_on = !_jit_on;
-                _nes.cpu.sh2_jtab = _jit_on ? _jit_table : NULL;
-        }
-#endif
         return (now & quit) == quit && (before & quit) != quit;
 }
 
@@ -2791,15 +2668,9 @@ _stop_pipeline(void)
         _wait_vblank();
         _wait_vblank();
         video_game_end();
-        if (_nes.ram_p != _nes.ram) {
-                nes_relocate_ram(&_nes, _nes.ram);
-                cpu_cache_way_mode_set(CPU_CACHE_MODE_4_WAY);
-                cpu_cache_purge();               /* ways 0-1 held the NES RAM */
-        }
         _in_game = false;
         _snd_reset();
 }
-
 
 /* A Famicom Disk System disk. Everything stays in work RAM, so it needs no
  * cartridge RAM: the disk file and its sides as the drive sees them (about
@@ -2896,7 +2767,7 @@ _load_game(const game_t *g)
         /* Big PRG games (>128 KB, e.g. SMB3) use SMALL_POOL (48) to prevent
          * mid-level CHR tile thrashing while still keeping ~396 KB of HWRAM
          * JIT space; <=128 KB PRG games get the full 63-page CHR pool. */
-        const uint32_t pool_n = (_settings.small_pool && (uint32_t)rom_buf[4] * 16384u > PRG_FAST_MAX)
+        const uint32_t pool_n = ((uint32_t)rom_buf[4] * 16384u > PRG_FAST_MAX)
                                 ? SMALL_POOL : POOL_PAGES;
         _dmc_req.on = 0;
         _dmc_job.on = 0;
@@ -3086,16 +2957,6 @@ _show_stats(bool *on)
         /* age of the buttons at the vblank, in 0.1 ms */
         p = _append(p, " pad ");
         p = _append_num(p, _pad_age / 84u);
-#ifdef AUTOTEST
-        p = _append(a, "st ");
-        p = _append_num(p, _dbg_stall);
-        p = _append(p, " dr ");
-        p = _append_num(p, _dropped);
-        p = _append(p, " lt ");
-        p = _append_num(p, video_late);
-        p = _append(p, " sh ");
-        p = _append_num(p, _fps_shown);
-#endif
         p = _append(p, "     ");
         *p = 0;
         /* average load, then the longest frame (% of a field) */
@@ -3333,7 +3194,7 @@ _run_game(const game_t *g)
 {
         const char *err;
         uint32_t last_vblank, m_busy = 0, s_mark = 0;
-        uint32_t ahead = 0;             /* frames started for a field still to come */
+        uint32_t field_from;            /* video_field() - _vblank_count */
         uint32_t flips_mark = video_flips;
         bool overlay_on = false;
         int i;
@@ -3370,6 +3231,17 @@ _run_game(const game_t *g)
         nes_reset(&_nes);
         _jit_table = _nes.cpu.sh2_jtab;
         _nes.cpu.sh2_jtab = _jit_on ? _jit_table : NULL;
+        {
+                /* A cartridge game: translate the code that can be found now, before
+                 * it starts (about a third of a second), so that fewer frames have to.
+                 * Blocks without a place in the table are kept in `side`. (SAVE_WORK's
+                 * tables are made again each time.) */
+                static uint32_t side[JIT_SIDE_BYTES / 4u];
+
+                cpu_sh2_jit_side(g->fds ? NULL : side);
+                if (!g->fds)
+                        nes_translate_ahead(&_nes, SAVE_WORK, SAVE_WORK_BYTES);
+        }
         _alog.count = 0;
         for (i = 0; i < SND_DMC_SLOTS; i++)
                 _dmc_cache[i].samples = 0, _dmc_cache[i].src = NULL;
@@ -3383,25 +3255,22 @@ _run_game(const game_t *g)
         }
         _snd_reset();
         _snd_waves_exp(_nes.mapper == 85 ? 1 : _nes.mapper == 19 ? 2 : 0);
-        _snd_waits_mark = SND_CTRL16(SC_WAITS);
 
         /* Always keep NES RAM in work ram and preserve the full SH-2 cache. */
-        video_delay_min = g->fds ? 1 : 0;        /* (new code to translate makes more long frames) */
-        video_low_lag = _settings.low_lag;
         video_game_begin();
         FRT_TCR = (uint8_t)((FRT_TCR & ~3) | 1);
         s_mark = _s_busy;
         _in_game = true;
         if (!_state_is(g))
                 _state_of.offset = 0;              /* (one game's state in memory) */
-#ifdef AUTOTEST
-        _auto_phase_set(1);
-#endif
         /* the first picture (the loop runs each frame's vblank part, then
          * the next picture) */
         _frame_field = video_field();
         nes_run_frame_top(&_nes, NULL, 0);
-        last_vblank = _vblank_count;
+        do {
+                last_vblank = _vblank_count;
+                field_from = video_field() - last_vblank;
+        } while (last_vblank != _vblank_count);
         _fps_vblank_mark = _vblank_count;
         _frames_this_second = 0;
 
@@ -3441,23 +3310,9 @@ _run_game(const game_t *g)
                          * effect and goes to the screen straight away */
                         const uint16_t t0 = _frt();
                         _frame_t0 = t0;
-                        /* the field this frame starts in; frames run back
-                         * to back (catching up) take the following fields */
-                        {
-                                const uint32_t now = video_field();
-                                _frame_field = ((int32_t)(now - (_frame_field + 1)) > 0)
-                                        ? now : _frame_field + 1;
-                                /* A frame made up for puts all later ones a field
-                                 * ahead of the display, and so on the screen a field
-                                 * later than need be: after half a second of that,
-                                 * back to this field (one frame is not shown).
-                                 * With low input delay: at once. */
-                                ahead = ((int32_t)(_frame_field - now) > 0) ? ahead + 1 : 0;
-                                if (ahead > (_settings.low_lag ? 0 : 30)) {
-                                        _frame_field = now;
-                                        ahead = 0;
-                                }
-                        }
+                        /* the field it should start in, also when the frames before it
+                         * took longer (both count the vblanks) */
+                        _frame_field = last_vblank + field_from;
                         _m_where = 2;
                         nes_run_frame_bottom(&_nes);
                         nes_run_frame_top(&_nes, NULL, 0);
@@ -3572,12 +3427,6 @@ main(void)
         _bup_start();
         _settings_load();
         _bup_move();
-#ifdef AUTO_WIDE
-        _settings.wide = 1;
-#endif
-#ifdef AUTO_SET
-        _settings.small_pool = ((AUTO_SET) >> 1) & 1;
-#endif
         video_set_wide(_settings.wide);
         _read_game_list();
         if (_folder_count == 0)
@@ -3770,14 +3619,13 @@ user_init(void)
         smpc_peripheral_init();
         _pad_ihr = scu_ic_ihr_get(SCU_IC_INTERRUPT_SYSTEM_MANAGER);
         scu_ic_ihr_set(SCU_IC_INTERRUPT_SYSTEM_MANAGER, _pad_interrupt);
-        cpu_intc_ihr_set(CPU_INTC_INTERRUPT_FRT_OCI, _pad_send);
+        cpu_intc_ihr_set(CPU_INTC_INTERRUPT_FRT_OCI, _tick);
         cpu_intc_ihr_set(CPU_INTC_INTERRUPT_ILLEGAL_INSTRUCTION, saturnes_mexc4);
         cpu_intc_ihr_set(CPU_INTC_INTERRUPT_ILLEGAL_SLOT, saturnes_mexc6);
         cpu_intc_ihr_set(CPU_INTC_INTERRUPT_CPU_ADDRESS_ERROR, saturnes_mexc9);
         cpu_intc_ihr_set(CPU_INTC_INTERRUPT_DMA_ADDRESS_ERROR, saturnes_mexc10);
         FRT_TCR = (uint8_t)((FRT_TCR & ~3) | 1);
         cd_block_init();
-
 
         /* Pattern page pool */
         for (i = 0; i < POOL_PAGES; i++)

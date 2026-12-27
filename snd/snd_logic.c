@@ -1,6 +1,6 @@
 /*
  * snd_logic.c - NES sound to SCSP register writes (included by the SH-2
- * program, saturn/main.c, and by the host tests).
+ * program, main.c, and by the host tests).
  *
  * Replays one NES frame's APU register writes through the emulator's own
  * APU control logic (src/apu.c: envelopes, sweeps, length and linear
@@ -55,7 +55,6 @@ enum { P0, P1, TRI, NOISE, DMC, DMC2, DMC3, DMC4, X0, X1, X2, PCM0, PCM1, FM0, N
 #define DMC_N 4                          /* slots a sample can rotate through */
 #define DMC_END (DMC + DMC_N)
 
-
 /* what the sound driver found out about the SCSP's FM depth at start-up */
 #ifdef SND_HOST_TEST
 static int snd_fmadj_test;
@@ -103,7 +102,6 @@ static uint8_t dmc_after = 0xFF;         /* the DAC level when the sample is ove
 static uint8_t tri_halt = 255;           /* TL of the stopped triangle, 0: it runs */
 static uint8_t dmc_fade[DMC_N];          /* steps left */
 static uint16_t dmc_fade_tl[DMC_N];
-
 
 /* expansion sound (slots X0-X2) */
 static uint8_t xkind;                    /* 0 none, 1 VRC6, 2 MMC5, 3 VRC7, 4 N163, 5 FDS (from the codes seen) */
@@ -672,7 +670,6 @@ static void update(void)
      * thinks a sample is playing */
 }
 
-
 /* ------------------------------------------------------------------------ */
 
 static uint32_t pos8;                    /* x256: next update, cycles into the frame */
@@ -683,7 +680,6 @@ void snd_logic_load(const apu_t *a)
 {
     int s;
     lg = *a;
-    lg.mem = 0;
     for (s = 0; s < NCH; s++) {
         s_tl[s] = 0xFFFF;
         s_pitch[s] = 0xFFFF;
@@ -706,9 +702,7 @@ void snd_logic_reset(void)
 {
     int s;
     apu_init(&lg);
-    lg.mem = 0;
     apu_init(&lg5);
-    lg5.mem = 0;
     xkind = 0;
     for (s = 0; s < 11; s++)
         v6r[s] = 0;

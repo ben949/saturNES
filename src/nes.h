@@ -97,21 +97,14 @@ struct nes {
     uint32_t  prg16_mask, prg8_mask, chr1k_mask;
     const uint8_t *chr;
 
-
     uint8_t   rng_loop;      /* the game may use the $C7E1 random loop (see nes.c) */
     uint8_t   tile_loop;     /* the game may use the $0795 tile loop in RAM (see nes.c) */
     uint8_t   ram[0x800] __attribute__((aligned(16)));   /* (ppu_oam_dma copies whole words) */
-    uint8_t  *ram_p;           /* where the 2 KB RAM is in use (ram, or moved) */
-    /* PRG bank cache (8 KB banks of a big PRG kept in fast memory) */
-    uint8_t  *bank_buf;
+    uint8_t  *ram_p;           /* = ram */
     /* pinned PRG: 8 KB banks [pin_first, pin_first + pin_count) copied to
      * pin_buf (fast memory) for good; other banks run from prg */
     uint8_t  *pin_buf;
     uint32_t  pin_first, pin_count;
-    uint32_t  bank_slots, bank_tick;
-    int8_t    bank_slot_of[64];
-    uint8_t   slot_bank[32];
-    uint32_t  slot_used[32];
     uint8_t   wram[0x2000];
     uint8_t   chr_ram[0x2000];
 
@@ -164,6 +157,7 @@ struct nes {
     uint32_t  m3_base, m3_last;
     const int16_t *m3_off;
 
+    /* (pad to mic: in this order, the SH-2 core uses them) */
     uint8_t   pad[2];          /* current button state, set by the frontend */
     uint8_t   pad_shift[2];
     uint8_t   pad_strobe;
@@ -252,22 +246,22 @@ int      nes_fds_frame(nes_t *n);
 /* What the game wrote to its disk, as the bytes that differ from the .fds
  * file (which must still be where nes_load_fds got it). _changes: returns the
  * length, 0 if more than max. _apply: puts them back; 0 if they are valid and
- * of this disk. _unsaved: written since fds.written was cleared, and the drive
- * has stopped. */
+ * of this disk. */
 uint32_t nes_fds_changes(const nes_t *n, uint8_t *out, uint32_t max);
 int      nes_fds_apply(nes_t *n, const uint8_t *in, uint32_t len);
-int      nes_fds_unsaved(const nes_t *n);
 int  nes_mapper_supported(int mapper);
-/* Right after nes_load: use a copy of the PRG ROM at another address (for
- * example in faster memory). */
-void nes_relocate_ram(nes_t *n, uint8_t *mem);
-void nes_bank_cache(nes_t *n, uint8_t *buf, uint32_t slots);
 /* Keep the last `bytes` of PRG (a multiple of 8 KB: the banks most
  * mappers keep fixed) in `buf` for good. */
 int      nes_pin_useful(const nes_t *n);      /* 0: no fixed bank to pin (32 KB boards) */
 void nes_pin_prg(nes_t *n, uint8_t *buf, uint32_t bytes);
+/* Right after nes_load: use a copy of the PRG ROM at another address (for
+ * example in faster memory). */
 void nes_relocate_prg(nes_t *n, const uint8_t *prg);
 void nes_reset(nes_t *n);
+/* SH-2, a cartridge game, after nes_reset: translate the code that can be found from the
+ * vectors on, before the game starts, so that it need not be done while it runs. work:
+ * `bytes` of memory for the time of the call (4-byte aligned; 88 KB will do). */
+void nes_translate_ahead(nes_t *n, void *work, uint32_t bytes);
 /* nes_run_frame in two halves: lines 0-239 up to the start of line 240 (the
  * frame is complete: on_frame), then vblank and the pre-render line. A
  * frontend can read the pad between them and run bottom then top, so that

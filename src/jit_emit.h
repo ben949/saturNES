@@ -22,11 +22,9 @@
 
 /* what an opcode reads and writes (liveness) */
 #define F_NZW 1u                         /* writes N and Z */
-#define F_NZR 2u
 #define F_CW  4u
 #define F_CR  8u
 #define F_VW  16u
-#define F_VR  32u
 #define F_ALL 64u                        /* anything may look: all live before it */
 #define F_END 128u                       /* a store that can end the run: the same (not if it is to RAM) */
 
@@ -469,8 +467,10 @@ static uint16_t *page_read(uint16_t *p)
 /* PPU registers without C where the PPU state allows it (cpu6502_sh2.sx) */
 extern const uint16_t cpu_sh2_pw0[], cpu_sh2_pw1[], cpu_sh2_pw3[], cpu_sh2_pw5[],
                       cpu_sh2_pw6[], cpu_sh2_pw7[], cpu_sh2_pr2[], cpu_sh2_pr7[];
-extern const uint16_t cpu_sh2_mwsel[], cpu_sh2_mw1[];
-uint8_t *cpu_sh2_sel, *cpu_sh2_m1;           /* (cpu6502.h) */
+extern const uint16_t cpu_sh2_mwsel[], cpu_sh2_mw1[], cpu_sh2_mw81[];
+extern const uint16_t cpu_sh2_rdl[], cpu_sh2_wrl[];                   /* any register */
+extern const uint16_t cpu_sh2_rp0[], cpu_sh2_rp1[], cpu_sh2_wp[];     /* $4016, $4017 */
+uint8_t *cpu_sh2_sel, *cpu_sh2_m1, *cpu_sh2_pads, cpu_sh2_same81;     /* (cpu6502.h) */
 const uint16_t *const cpu_sh2_pw[8] = {      /* (.Lslow_write uses it too) */
     cpu_sh2_pw0, cpu_sh2_pw1, 0, cpu_sh2_pw3, 0, cpu_sh2_pw5, cpu_sh2_pw6, cpu_sh2_pw7 };
 static const uint16_t *const ppu_r[8] = { 0, 0, cpu_sh2_pr2, 0, 0, 0, 0, cpu_sh2_pr7 };
@@ -545,9 +545,14 @@ static uint16_t *read_op(uint16_t *p, const ins_t *in, int to)
                 return p;
             }
             if (a >= 0x2000 && a < 0x4100) { /* a register: always slow */
+                if (a == 0x4016 || a == 0x4017) {
+                    p = call_to(p, a & 1u ? cpu_sh2_rp1 : cpu_sh2_rp0, 0x0009);
+                    EXTSB(0, to);
+                    return p;
+                }
                 p = flush_pend(p);
                 p = lit_w(p, a, 1);
-                LDGL(44);
+                p = lit_l(p, (uint32_t)cpu_sh2_rdl, 0);
                 JSR0();
                 NOP();
                 EXTSB(0, to);
@@ -608,6 +613,10 @@ static uint16_t *write_op(uint16_t *p, const ins_t *in, int reg, uint32_t rem)
             /* a register or a mapper write: always slow */
             if (cpu_sh2_sel && (a & 0xE001) == 0x8000) {
                 p = call_to(p, cpu_sh2_mwsel, (uint16_t)(0x6003 | (reg << 4)));
+            } else if (cpu_sh2_same81 && (a & 0xE001) == 0x8001) {
+                p = call_to(p, cpu_sh2_mw81, (uint16_t)(0x6003 | (reg << 4)));
+            } else if (a == 0x4016) {
+                p = call_to(p, cpu_sh2_wp, (uint16_t)(0x6003 | (reg << 4)));
             } else if (cpu_sh2_m1 && a >= 0x8000) {
                 p = call_to(p, cpu_sh2_mw1 + ((a >> 13) & 3) * 2, (uint16_t)(0x6003 | (reg << 4)));
             } else if (a < 0x4000 && cpu_sh2_pw[a & 7u]) {
@@ -619,7 +628,7 @@ static uint16_t *write_op(uint16_t *p, const ins_t *in, int reg, uint32_t rem)
                 p = lit_w(p, a, 1);
                 if (a & 0x8000)
                     EXTUW(1, 1);
-                LDGL(48);
+                p = lit_l(p, (uint32_t)cpu_sh2_wrl, 0);
                 JSR0();
                 NOP();
             }
