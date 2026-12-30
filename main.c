@@ -51,10 +51,6 @@
 #define COLD_CODE _Pragma("GCC push_options") _Pragma("GCC optimize (\"Os\")")
 #define COLD_END  _Pragma("GCC pop_options")
 
-#define SCREEN_W        320
-#define NES_COLS        256
-#define X_OFFSET        ((SCREEN_W - NES_COLS) / 2)
-
 #define SND_RAM(o)      ((volatile uint16_t *)(0x25A00000UL + (o)))
 #define SND_CTRL16(o)   (*SND_RAM(SND_CTRL + (o)))
 
@@ -2250,7 +2246,7 @@ _exit_cd(void)
         scu_ic_mask_set(SCU_IC_MASK_ALL);
         for (i = 0; i < 14; i++)                 /* the interrupts are the BIOS's again */
                 scu_ic_ihr_set((scu_ic_interrupt_t)(SCU_IC_INTERRUPT_VBLANK_IN + i), NULL);
-        *(volatile uint16_t *)VDP2(0x020) = 0;   /* BGON: a black screen */
+        VDP2_REG16(0x020) = 0;                   /* BGON: a black screen */
         bios_cd_player_execute();
 }
 
@@ -2506,7 +2502,6 @@ _save_name(int k, const char **right)
 {
         static char blocks[8];
 
-        blocks[0] = 0;
         ui_add_uint(blocks, _saves->blocks[k]);
         *right = blocks;
         return _saves->names[k];
@@ -2576,7 +2571,6 @@ _saves_screen(void)
                 }
                 if (info) {             /* the box: delete that one? Or how much is free */
                         char text[64];
-                        text[0] = 0;
                         if (confirm) {
                                 ui_buttons("AYes|BNo");
                                 ui_info("Delete?", _saves->names[cursor]);
@@ -2639,7 +2633,6 @@ _game_name(int k, const char **right)
         (void)right;
         if (!is_folder)
                 return s;
-        name[0] = 0;
         ui_add(ui_add(name, s), "/");
         return name;
 }
@@ -2671,11 +2664,16 @@ _menu(const char *message)
                         kind = -1;
                 }
                 if (kind < 0) {                 /* what is the chosen line? */
+                        char keys[40], *p;
                         kind = _folder_count
                                 ? (int)_be32(_pak_entry(_folder_first + (uint32_t)_cursor) + 60) : 3;
-                        ui_buttons(_folder_count == 0 ? (_folder != ROOT_FOLDER ? "BBack|CSaves|XSettings" : "CSaves|XSettings")
-                            : kind == 2 ? (_folder != ROOT_FOLDER ? "AOpen|BBack|CSaves|XSettings" : "AOpen|CSaves|XSettings")
-                            : (_folder != ROOT_FOLDER ? "APlay|BBack|CSaves|XSettings" : "APlay|CSaves|XSettings"));
+                        p = keys;
+                        if (_folder_count)
+                                p = ui_add(p, kind == 2 ? "AOpen|" : "APlay|");
+                        if (_folder != ROOT_FOLDER)
+                                p = ui_add(p, "BBack|");
+                        ui_add(p, "CSaves|XSettings");
+                        ui_buttons(keys);
                         if (_pak_failed())      /* (the next press reads it again) */
                                 message = no_disc;
                         ui_foot(message ? message : _folder_count == 0 ? "No games on this disc"
@@ -2919,9 +2917,7 @@ _load_game(const game_t *g)
                 const int mapper = (rom_buf[6] >> 4) | (rom_buf[7] & 0xF0);
                 if (nes_mapper_supported(mapper))
                         return "Not a valid ROM";
-                strcpy(msg, "Mapper ");
-                ui_format_uint(msg + 7, (uint32_t)mapper);
-                strcat(msg, " not supported yet");
+                ui_add(ui_add_uint(ui_add(msg, "Mapper "), (uint32_t)mapper), " not supported yet");
                 return msg;
         }
         memset(_snap, 0, sizeof _snap);
@@ -3001,22 +2997,6 @@ COLD_END
 
 COLD_CODE
 /* Frame counter overlay, on the text layer inside the picture. */
-static char *
-_append(char *p, const char *s)
-{
-        while (*s)
-                *p++ = *s++;
-        return p;
-}
-
-static char *
-_append_num(char *p, uint32_t v)
-{
-        char t[12];
-        ui_format_uint(t, v);
-        return _append(p, t);
-}
-
 static void
 _show_stats(bool *on)
 {
@@ -3039,12 +3019,11 @@ _show_stats(bool *on)
         /* code translation first: a JIT flush, and the most blocks translated
          * in one frame, say whether the master is short of translated code */
         {
-                extern uint32_t cpu_sh2_jit_flushes;
-                p = _append(c, "fl ");
-                p = _append_num(p, cpu_sh2_jit_flushes);
-                p = _append(p, " tr ");
-                p = _append_num(p, _st_tr);
-                p = _append(p, " ");
+                p = ui_add(c, "fl ");
+                p = ui_add_uint(p, cpu_sh2_jit_flushes);
+                p = ui_add(p, " tr ");
+                p = ui_add_uint(p, _st_tr);
+                p = ui_add(p, " ");
         }
         /* sound: "waits" = times the sound CPU ran out of frames (the
          * sound holds for a moment); "snd off" = it stopped running */
@@ -3052,84 +3031,84 @@ _show_stats(bool *on)
                 /* diagnostics: start-up stage, and whether its loop runs */
                 static uint16_t last_loops;
                 const uint16_t loops = SND_CTRL16(SC_LOOPS);
-                p = _append(p, "snd off s");
-                p = _append_num(p, SND_CTRL16(SC_STAGE));
-                p = _append(p, loops != last_loops ? " run" : " stop");
+                p = ui_add(p, "snd off s");
+                p = ui_add_uint(p, SND_CTRL16(SC_STAGE));
+                p = ui_add(p, loops != last_loops ? " run" : " stop");
                 last_loops = loops;
         } else {
-                p = _append(p, "waits ");
-                p = _append_num(p, (uint16_t)(waits - last_waits));
+                p = ui_add(p, "waits ");
+                p = ui_add_uint(p, (uint16_t)(waits - last_waits));
                 /* sound cpu: busiest moment of the last second, and key
                  * offs it gave up waiting for */
-                p = _append(p, " snd ");
-                p = _append_num(p, SND_CTRL16(SC_BUSY));
-                p = _append(p, "%");
+                p = ui_add(p, " snd ");
+                p = ui_add_uint(p, SND_CTRL16(SC_BUSY));
+                p = ui_add(p, "%");
                 if (_snd_full) {
-                        p = _append(p, " q");
-                        p = _append_num(p, _snd_full);
+                        p = ui_add(p, " q");
+                        p = ui_add_uint(p, _snd_full);
                 }
                 if (SND_CTRL16(SC_TMO)) {
-                        p = _append(p, " t");
-                        p = _append_num(p, SND_CTRL16(SC_TMO));
+                        p = ui_add(p, " t");
+                        p = ui_add_uint(p, SND_CTRL16(SC_TMO));
                 }
-                p = _append(p, " r");
-                p = _append_num(p, _cart_ram_mb);
-                p = _append(p, "M");
+                p = ui_add(p, " r");
+                p = ui_add_uint(p, _cart_ram_mb);
+                p = ui_add(p, "M");
         }
         if (_last_save_rc == 0) {
-                p = _append(p, " save ok");
+                p = ui_add(p, " save ok");
         } else if (_last_save_rc > 0) {
-                p = _append(p, " save e");
-                p = _append_num(p, (uint32_t)_last_save_rc);
+                p = ui_add(p, " save e");
+                p = ui_add_uint(p, (uint32_t)_last_save_rc);
         }
-        p = _append(p, "     ");
+        p = ui_add(p, "     ");
         *p = 0;
         last_waits = waits;
         last_ticks = ticks;
-        p = _append(a, "fps ");
-        p = _append_num(p, _fps);
-        p = _append(p, "/");
-        p = _append_num(p, _fps_shown);
+        p = ui_add(a, "fps ");
+        p = ui_add_uint(p, _fps);
+        p = ui_add(p, "/");
+        p = ui_add_uint(p, _fps_shown);
         /* pacing: delay in fields (0: shown at the next vblank), frames late (total) */
-        p = _append(p, " d");
-        p = _append_num(p, (uint32_t)video_delay());
-        p = _append(p, " late ");
-        p = _append_num(p, video_late);
-        p = _append(p, " drop ");
-        p = _append_num(p, _dropped);
+        p = ui_add(p, " d");
+        p = ui_add_uint(p, (uint32_t)video_delay());
+        p = ui_add(p, " late ");
+        p = ui_add_uint(p, video_late);
+        p = ui_add(p, " drop ");
+        p = ui_add_uint(p, _dropped);
         /* age of the buttons at the vblank, in 0.1 ms */
-        p = _append(p, " pad ");
-        p = _append_num(p, _pad_age / 84u);
-        p = _append(p, "     ");
+        p = ui_add(p, " pad ");
+        p = ui_add_uint(p, _pad_age / 84u);
+        p = ui_add(p, "     ");
         *p = 0;
         /* average load, then the longest frame (% of a field) */
-        p = _append(b, "cpu1 ");
-        p = _append_num(p, _st_master);
-        p = _append(p, "/");
-        p = _append_num(p, _st_mmax);
-        p = _append(p, " cpu2 ");
-        p = _append_num(p, _st_slave);
-        p = _append(p, "/");
-        p = _append_num(p, _st_smax);
-        p = _append(p, _jit_on ? " jit" : " nojit");
+        p = ui_add(b, "cpu1 ");
+        p = ui_add_uint(p, _st_master);
+        p = ui_add(p, "/");
+        p = ui_add_uint(p, _st_mmax);
+        p = ui_add(p, " cpu2 ");
+        p = ui_add_uint(p, _st_slave);
+        p = ui_add(p, "/");
+        p = ui_add_uint(p, _st_smax);
+        p = ui_add(p, _jit_on ? " jit" : " nojit");
         /* how long the master waited for the slave to take the frame */
-        p = _append(p, " w");
-        p = _append_num(p, _st_wmax);
+        p = ui_add(p, " w");
+        p = ui_add_uint(p, _st_wmax);
         *p = 0;
         /* slave's drawing work of one frame: pages uploaded (bg, sprite),
          * rows of the second map, and whether the whole map was rebuilt */
-        p = _append(d, "pg ");
-        p = _append_num(p, _st_bg);
-        p = _append(p, " sp ");
-        p = _append_num(p, _st_spr);
-        p = _append(p, " al ");
-        p = _append_num(p, _st_alt);
-        p = _append(p, " mf ");
-        p = _append_num(p, _st_full);
+        p = ui_add(d, "pg ");
+        p = ui_add_uint(p, _st_bg);
+        p = ui_add(p, " sp ");
+        p = ui_add_uint(p, _st_spr);
+        p = ui_add(p, " al ");
+        p = ui_add_uint(p, _st_alt);
+        p = ui_add(p, " mf ");
+        p = ui_add_uint(p, _st_full);
         /* longest sound render on the slave, % of a field (its share of cpu2) */
-        p = _append(p, " snd ");
-        p = _append_num(p, _st_snd);
-        p = _append(p, "  ");
+        p = ui_add(p, " snd ");
+        p = ui_add_uint(p, _st_snd);
+        p = ui_add(p, "  ");
         *p = 0;
         video_text_clear(21, 5, TEXT_COLS - 5);
         video_text_clear(22, 5, TEXT_COLS - 5);
@@ -3393,10 +3372,7 @@ _run_game(const game_t *g)
         _dmc_end_level = 0;
         _dmc_dac_seen = 0;                      /* (a new game's count starts at 0) */
         _dropped = 0;
-        {
-                extern uint32_t cpu_sh2_jit_flushes;
-                cpu_sh2_jit_flushes = 0;
-        }
+        cpu_sh2_jit_flushes = 0;
         _snd_reset();
         _snd_waves_exp(_nes.mapper == 85 ? 1 : _nes.mapper == 19 ? 2 : 0);
 
@@ -3503,17 +3479,14 @@ _run_game(const game_t *g)
                                 _m_max = 0;
                                 _s_max = 0;
                                 _m_wmax = 0;
-                                {
-                                        extern uint32_t cpu_sh2_jit_frame_max;
-                                        _st_tr = cpu_sh2_jit_frame_max;
-                                        cpu_sh2_jit_frame_max = 0;
-                                        _st_bg = video_c_bg;
-                                        _st_spr = video_c_spr;
-                                        _st_alt = video_c_alt;
-                                        _st_full = video_c_full;
-                                        _st_snd = _snd_max * 100u / (FRT_PER_SEC / 60);
-                                        _snd_max = 0;
-                                }
+                                _st_tr = cpu_sh2_jit_frame_max;
+                                cpu_sh2_jit_frame_max = 0;
+                                _st_bg = video_c_bg;
+                                _st_spr = video_c_spr;
+                                _st_alt = video_c_alt;
+                                _st_full = video_c_full;
+                                _st_snd = _snd_max * 100u / (FRT_PER_SEC / 60);
+                                _snd_max = 0;
                                 _st_slave = (sb - s_mark) * 100 / span;
                                 s_mark = sb;
                                 m_busy = 0;

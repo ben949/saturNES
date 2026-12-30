@@ -134,7 +134,13 @@ uint32_t cpu_sh2_jit_oplen(uint8_t op);
 void cpu_sh2_jit_forget(const void *lo, const void *hi);   /* code arena 1 or 2 (or NULL) */
 extern void (*cpu_sh2_jit_purge)(void);   /* full cache purge after flush */
 extern void (*cpu_sh2_jit_purge_range)(const void *addr, uint32_t bytes); /* line purge */
-extern uint32_t cpu_sh2_jit_blocks;       /* blocks translated (statistics) */
+/* statistics: blocks translated, how often all were thrown away, the most translated in a frame */
+extern uint32_t cpu_sh2_jit_blocks, cpu_sh2_jit_flushes, cpu_sh2_jit_frame_max;
+/* FDS games, before cpu_sh2_jit_init: where the notes about code in RAM are (NULL: a cartridge
+ * game); after it: code from address lo on never changes */
+void cpu_sh2_jit_ram_code(uint8_t *mem);
+void cpu_sh2_jit_fixed(uint16_t lo);
+void cpu_sh2_jit_frame(uint32_t budget);  /* a new frame: so many blocks at most */
 /* MMC3: where the bank select register is kept (0: another board). Set before
  * anything is translated. */
 extern uint8_t *cpu_sh2_sel;

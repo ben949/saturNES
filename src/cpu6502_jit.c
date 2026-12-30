@@ -77,8 +77,6 @@ static uint32_t jcode_all(void)
 {
     return jarena_words[0] + jarena_words[1] + jarena_words[2];
 }
-extern void (*cpu_sh2_jit_purge)(void);
-void cpu_sh2_jit_forget(const void *lo, const void *hi);
 
 /* ---- code in RAM (FDS games; the 32 KB at $6000-$DFFF, then the BIOS) ----
  * It is translated too. A page that has translated code gets no entry in the
@@ -103,7 +101,6 @@ void cpu_sh2_jit_forget(const void *lo, const void *hi);
 typedef struct { uint32_t key, code; } rside_t;   /* key: offset in the ROM | 8 KB window << 20 | most cycles << 22; 0: free */
 static rside_t *rside;
 static uint32_t rside_n;
-void cpu_sh2_jit_side(void *mem);
 static uint8_t *jram;                        /* 0: a cartridge game */
 static cpu6502_t *jcpu;
 static uint32_t jq_in, jq_out;

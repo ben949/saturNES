@@ -527,7 +527,7 @@ static __attribute__((noinline)) void ppu_write_slow(ppu_t *p, uint16_t addr, ui
  * `until`, while this frame's copies of the written pages stay as they are */
 void ppu_fastw_arm(ppu_t *p, uint32_t until)
 {
-#if defined(PPU_PAGE_4BPP) && defined(PPU_NO_SW_RENDER) && !defined(PPU_TRACE)
+#if defined(PPU_PAGE_4BPP) && defined(PPU_NO_SW_RENDER)
     ppu_fastw_t *f = &ppu_fastw;
     /* CHR-RAM: only the page written last, already this frame's copy */
     const uint32_t cw_ok = !p->chr_writable ? 2u : p->cw_epoch == p->epoch;
@@ -560,7 +560,7 @@ void ppu_fastw_arm(ppu_t *p, uint32_t until)
 
 int ppu_fastw_tile(const uint8_t *src, int first, int end)
 {
-#if defined(PPU_PAGE_4BPP) && !defined(PPU_TRACE)
+#ifdef PPU_PAGE_4BPP
     const ppu_fastw_t *f = ppu_fastw_on;
     ppu_t *p;
     uint32_t v, o;
@@ -598,7 +598,7 @@ int ppu_fastw_tile(const uint8_t *src, int first, int end)
 
 uint32_t ppu_fastw_run(const uint8_t *src, uint8_t val, uint32_t n)
 {
-#if defined(PPU_PAGE_4BPP) && !defined(PPU_TRACE)
+#ifdef PPU_PAGE_4BPP
     const ppu_fastw_t *f = ppu_fastw_on;
     ppu_t *p;
     uint32_t v, o, i, step;

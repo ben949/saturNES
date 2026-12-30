@@ -6,7 +6,6 @@
 #define C_BODY 16
 #define C_BODYN 16
 #define C_DARK 32
-#define C_DARKN 5
 #define C_PAN 40
 #define C_PANN 5
 #define C_SEL 48
@@ -18,7 +17,6 @@
 #define C_HI 6
 #define C_LO 7
 #define C_TONE 64
-#define C_FREE 80
 
 enum { ART_NAME, ART_SETTINGS, ART_SAVES, ART_A, ART_B, ART_C, ART_X, ART_Y, ART_Z, ART_L, ART_R, ART_A_DOWN, ART_B_DOWN, ART_C_DOWN, ART_X_DOWN, ART_Y_DOWN, ART_Z_DOWN, ART_L_DOWN, ART_R_DOWN };
 #define UI_DOWN 8          /* from a button to its pressed picture */

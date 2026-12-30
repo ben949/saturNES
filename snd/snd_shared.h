@@ -19,7 +19,6 @@
 #define SND_QUEUE       0x08100
 #define SND_QSLOTS      16
 #define SND_QSLOT_BYTES 0x1010          /* header + 1024 x 4-byte entries */
-#define SND_QSLOT_MAX   1020
 #define SND_WAVE_N      256             /* samples per loop, pulse and triangle */
 /* Wave sets: set j holds 2^j periods in the same 256 samples, so a high
  * note plays a lower SCSP pitch (OCT stays small) and switching sets never

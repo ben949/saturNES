@@ -170,7 +170,6 @@ struct nes {
     /* Called when a $4015 write starts a DMC sample (before the write is
      * logged); the frontend may add its own entries to alog. */
     void    (*on_dmc_start)(struct nes *n);
-    void     *user;
 
     /* lazy scanline state (see nes.c) */
     uint8_t   dac_writes;      /* $4011 writes (counter, for the frontend) */

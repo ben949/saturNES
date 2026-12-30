@@ -180,7 +180,6 @@ _lock_vblank(void)
         return r;
 }
 
-extern volatile uint32_t video_no_slot;
 /* the back screen: one colour at addr, or a table of 240 */
 static void
 _back_from(uint32_t addr, int table)

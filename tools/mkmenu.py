@@ -412,7 +412,7 @@ def main(argv):
     here=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),'menuart.h')
     with open(here+'.new','w') as f:
         f.write('/* menuart.h - made by tools/mkmenu.py: do not edit */\n#ifndef SATURNES_MENUART_H\n#define SATURNES_MENUART_H\n#include <stdint.h>\n\n')
-        for n in 'BODY BODYN DARK DARKN PAN PANN SEL BLACK WHITE TXT DIM INK HI LO TONE FREE'.split(): f.write('#define C_%s %d\n'%(n,globals()[n]))
+        for n in 'BODY BODYN DARK PAN PANN SEL BLACK WHITE TXT DIM INK HI LO TONE'.split(): f.write('#define C_%s %d\n'%(n,globals()[n]))
         f.write('\nenum { '+', '.join('ART_'+n for n,p,s in PIC)+' };\n#define UI_DOWN 8          /* from a button to its pressed picture */\n\n')
         table(f,'uint16_t','art_colour[256]',[0x8000|five(b)<<10|five(gg)<<5|five(r) for r,gg,b in P],'0x%04X')
         f.write('/* where it stands (x: buttons are put anywhere), its size, its colours, where its dots are in art_dots: two in a byte, 0 = nothing */\n')

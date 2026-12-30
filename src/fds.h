@@ -1122,18 +1122,12 @@ int nes_load_fds(nes_t *n, const uint8_t *disk, uint32_t size, uint8_t *mem,
     n->fds.cur = 0;                          /* side A in the drive */
     n->fds.ctrl = 0x06;
 #ifdef __sh__
-    {
-        extern void cpu_sh2_jit_ram_code(uint8_t *mem);
-        cpu_sh2_jit_ram_code(mem);
-    }
+    cpu_sh2_jit_ram_code(mem);
     cpu_sh2_sel = cpu_sh2_m1 = 0;            /* (no other game's mapper) */
     cpu_sh2_same81 = 0;
     cpu_sh2_pads = n->pad;
     cpu_sh2_jit_init(&n->cpu, mem, 0x8000u + FDS_BIOS_BYTES);
-    {
-        extern void cpu_sh2_jit_fixed(uint16_t lo);
-        cpu_sh2_jit_fixed(0xE000u);
-    }
+    cpu_sh2_jit_fixed(0xE000u);
 #endif
     return 0;
 }

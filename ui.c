@@ -278,12 +278,6 @@ char *ui_add_uint(char *to, uint32_t v)
     return ui_add(to, d + n);
 }
 
-void ui_format_uint(char *out, uint32_t v)
-{
-    *out = 0;
-    (void)ui_add_uint(out, v);
-}
-
 /* ---- screens ---- */
 
 #define EXIT_Y   13

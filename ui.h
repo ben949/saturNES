@@ -43,6 +43,5 @@ int ui_changed(int *x, int *y, int *w, int *h);
 
 char *ui_add(char *to, const char *s);        /* s behind `to` -> its new end */
 char *ui_add_uint(char *to, uint32_t v);
-void ui_format_uint(char *out, uint32_t v);
 
 #endif

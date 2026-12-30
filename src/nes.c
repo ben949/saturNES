@@ -620,7 +620,7 @@ static void fme7_catch_up(nes_t *n)
 
 /* When the counter next goes from 0 to $FFFF (an IRQ, if enabled). A
  * change that brings it closer stops the CPU's run (run_to looks again). */
-static void timer_set(nes_t *n, uint32_t at)
+static __attribute__((noinline)) void timer_set(nes_t *n, uint32_t at)
 {
     const uint32_t was = n->mapper_irq_at;
     n->mapper_irq_at = at;
@@ -1329,8 +1329,6 @@ static void m118_nt(nes_t *n);
 static void m118_set_nt(nes_t *n);
 static void more_init(nes_t *n);
 static void timer_due_more(nes_t *n);
-static void vrc7_init(nes_t *n);
-static void vrc7_write(nes_t *n, uint16_t a, uint8_t v);
 static void ee_write(nes_t *n, uint8_t v);
 static uint8_t ee_read(const nes_t *n, uint16_t a);
 static void m118_write(nes_t *n, uint16_t a, uint8_t v);
@@ -2049,7 +2047,6 @@ static void mapper_init(nes_t *n)
     }
 #ifdef __sh__
     {
-        extern void cpu_sh2_jit_fixed(uint16_t lo);
         uint16_t flo = 0xFFFFu;
         if (n->prg_size <= 0x8000u)
             flo = 0x8000u;
@@ -2878,10 +2875,7 @@ int nes_load(nes_t *n, const uint8_t *rom, uint32_t size, ppu_page_t *pool, int3
     n->ppu.chr_writable = chr_size == 0 || mapper == 74 || mapper == 119;   /* (pages of CHR ROM never are) */
     mapper_init(n);
 #ifdef __sh__
-    {
-        extern void cpu_sh2_jit_ram_code(uint8_t *mem);
-        cpu_sh2_jit_ram_code(0);
-    }
+    cpu_sh2_jit_ram_code(0);
     cpu_sh2_jit_init(&n->cpu, n->prg, n->prg_size);
 #endif
     return 0;
@@ -4002,7 +3996,6 @@ void nes_run_frame_top(nes_t *n, uint8_t *fb, uint32_t pitch)
     ppu_t *p = &n->ppu;
 #if defined(__sh__) && defined(JIT_FRAME_BUDGET)
     {
-        extern void cpu_sh2_jit_frame(uint32_t budget);
         if (jtab_now != n->cpu.sh2_jtab) {   /* translation switched on or off (L+R+Z): */
             jtab_now = n->cpu.sh2_jtab;      /* the core's quick look-up does not check */
             cpu_sh2_jit_flush();
@@ -4646,8 +4639,6 @@ static __attribute__((noinline)) void jy_catch_up(nes_t *n)
     }
     n->x2.jy_t0 = now;
 }
-
-static __attribute__((noinline)) void timer_set(nes_t *n, uint32_t at);
 
 static __attribute__((noinline)) void jy_schedule(nes_t *n)
 {
