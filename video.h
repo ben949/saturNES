@@ -26,7 +26,9 @@ void video_menu_on(const uint16_t colours[256]);
 void video_menu_copy(const uint8_t *picture, int x, int y, int w, int h);
 /* Text over the game: a 40x30 character grid. */
 void video_text_line(int row, int col, const char *s);   /* on black, direct */
-void video_text_clear(int row, int col, int n);
+/* A box over the game (ui.h: ui_panel): 0 the statistics, at the lower right; 1 a message, at the lower left (stats: are
+ * the statistics there too?). w: how many cells wide (0: none) */
+void video_panel(int which, const uint32_t *cells, int w, int stats);
 
 /* 8 KB of low work RAM for the video (0xD6000-0xD8000 of it): video.c's tables, and the
  * palettes of each frame snapshot (main.c: ppu_frame_t.pals) */
@@ -48,7 +50,6 @@ void video_build(const ppu_frame_t *f);
 /* Publish the frame whose emulation started in `field` (video_field() then). */
 void video_publish_at(uint32_t field);
 uint32_t video_field(void);
-int video_delay(void);                  /* 0: a frame is shown at the first vblank after it started; 1: at the second */
 extern volatile uint32_t video_late, video_skipped;   /* (stats) */
 
 /* Master, VBLANK-IN interrupt. */

@@ -129,6 +129,8 @@ void cpu_sh2_jit_flush(void);
 int cpu_sh2_jit_ahead(const uint8_t *host, uint32_t pc, uint32_t room, uint32_t *last);
 #define JIT_SIDE_BYTES 8192u                 /* of what cpu_sh2_jit_side takes (NULL: none) */
 void cpu_sh2_jit_side(void *mem);
+/* slow memory for blocks made ahead, two pieces (or 0); after init, before nes_translate_ahead */
+void cpu_sh2_jit_store(void *mem, uint32_t bytes, void *more, uint32_t more_bytes);
 int cpu_sh2_jit_plausible(const uint8_t *h, const uint8_t *end);
 uint32_t cpu_sh2_jit_oplen(uint8_t op);
 void cpu_sh2_jit_forget(const void *lo, const void *hi);   /* code arena 1 or 2 (or NULL) */

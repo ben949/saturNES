@@ -41,7 +41,7 @@ typedef char click_size[sizeof art_click == UI_CLICK_N ? 1 : -1];
 static uint8_t *_to;               /* the picture */
 static int _clip0, _clip1 = UI_W;  /* text is only drawn between these */
 static struct { int16_t x, y, w, h; } _new[16];
-static int _new_n;
+static int _new_n, _new_out;       /* how many, and how many of them were asked for */
 
 static struct {
     ui_name_t name;
@@ -77,13 +77,15 @@ static void _changed(int x, int y, int w, int h)
 
 int ui_changed(int *x, int *y, int *w, int *h)
 {
-    if (_new_n == 0)
+    if (_new_out >= _new_n) {
+        _new_n = _new_out = 0;
         return 0;
-    _new_n--;
-    *x = _new[_new_n].x;
-    *y = _new[_new_n].y;
-    *w = _new[_new_n].w;
-    *h = _new[_new_n].h;
+    }
+    *x = _new[_new_out].x;
+    *y = _new[_new_out].y;
+    *w = _new[_new_out].w;
+    *h = _new[_new_out].h;
+    _new_out++;
     return 1;
 }
 
@@ -291,7 +293,7 @@ void ui_screen(uint8_t *picture, ui_kind_t kind)
     _to = picture;
     _clip0 = 0;
     _clip1 = UI_W;
-    _new_n = 0;
+    _new_n = _new_out = 0;
     _keys_n = 0;
     _list.count = _list.round = _list.paged = 0;
     _list.games = kind == UI_GAMES;
@@ -519,4 +521,67 @@ void ui_info(const char *head, const char *text)
             text++;
         y += 10;
     }
+}
+
+/* ---- the statistics and messages over a game ---- */
+
+/* 0 nothing, 1-3 words, numbers, what is wrong, 4 their shadow, 5 the box, 6 its edge */
+#define RGB15(r, g, b) (uint16_t)((b) << 10 | (g) << 5 | (r))
+const uint16_t ui_panel_colours[16] = {
+    0, RGB15(21, 21, 21), RGB15(30, 30, 30), RGB15(31, 7, 5), RGB15(0, 0, 0), RGB15(1, 1, 1), RGB15(13, 13, 13)
+};
+
+static void _panel_dot(uint32_t *cells, int x, int y, uint32_t c)
+{
+    uint32_t *const row = &cells[((y >> 3) * UI_PANEL_W + (x >> 3)) * 8 + (y & 7)];
+    const int s = (7 - (x & 7)) * 4;
+    *row = (*row & ~(15u << s)) | c << s;
+}
+
+int ui_panel(uint32_t *cells, const char *text, int fit)
+{
+    static const uint8_t column[4] = { 6, 45, 102, 136 };
+    const int h = 14;
+    int w = UI_PANEL_W * 8, x, y, i, j, n = 0;
+    uint32_t c = fit ? 2 : 1;
+
+    if (fit) {
+        const char *p;
+        for (x = column[0] + 5, p = text; *p; p++)
+            if (*p >= 4)
+                x += font_list[_glyph(*p)][0] + 1;
+        if (x < w)
+            w = (x + 7) & ~7;
+    }
+
+    memset(cells, 0, UI_PANEL_W * UI_PANEL_H * 32);
+    for (y = 0; y < h; y++) {
+        const int k = y < h - 1 - y ? y : h - 1 - y, in = k == 0 ? 2 : k == 1 ? 1 : 0;      /* round corners */
+        for (x = in; x < w - in; x++)
+            _panel_dot(cells, x, y, k == 0 || x == in || x == w - 1 - in ? 6 : 5);
+    }
+    for (x = column[0]; *text; text++) {
+        const uint8_t *g;
+        if (*text < 4) {
+            c = (uint32_t)*text;
+            continue;
+        }
+        if (*text == '\t') {
+            if (n < 3)
+                x = column[++n];
+            continue;
+        }
+        g = font_list[_glyph(*text)];
+        if (x + g[0] >= w - 3)
+            break;
+        for (j = 0; j < 8; j++)
+            for (i = 0; i < g[0]; i++)
+                if (g[j + 1] >> i & 1) {
+                    _panel_dot(cells, x + i, 3 + j, c);
+                    if (j < 7 && !(g[j + 2] >> i & 1))
+                        _panel_dot(cells, x + i, 4 + j, 4);
+                }
+        x += g[0] + 1;
+    }
+    return w >> 3;
 }

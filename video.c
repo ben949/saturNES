@@ -32,6 +32,7 @@
 #include <string.h>
 
 #include "video.h"
+#include "ui.h"
 #include "font8.h"
 /* Code that runs rarely (start-up, text layer, game start/end): compiled for size */
 #define COLD_CODE _Pragma("GCC push_options") _Pragma("GCC optimize (\"Os\")")
@@ -74,6 +75,8 @@ static uint16_t _wx[264 + 1];    /* full width: dot where NES x starts */
 #define BLACK_CHAR   (FONT_CHAR + 96)
 #define BOXED_CHAR   (FONT_CHAR + 97)            /* font on a black background */
 #define TEXT_PAL     8                           /* CRAM 256 + 128-143 */
+#define PANEL_PAL    9                           /* + 144-159: the boxes' over a game */
+#define PANEL_CHAR   (FONT_CHAR + 200)           /* their cells, behind the letters */
 #define SPR_CRAM     512
 /* 1-word pattern name, auxiliary mode 1: palette 4 bits, cell 12 bits (the
  * upper cell number bits come from the screen's supplement register) */
@@ -204,11 +207,6 @@ video_field(void)
         return _field;
 }
 
-int
-video_delay(void)
-{
-        return _delay;
-}
 static volatile int32_t _game __uncached;
 static volatile int32_t _clip_shown __uncached = -1;
 volatile uint32_t video_flips __uncached;
@@ -225,10 +223,6 @@ static volatile uint32_t _again_in __uncached, _again_out __uncached;
 
 /* drawing CPU only */
 static int32_t _building = -1;
-/* per-frame work counters, shown on the stats overlay (slave side, reset by
- * video_build: pages uploaded to VRAM, rows of the second map, full rebuild) */
-volatile uint32_t video_c_bg __uncached, video_c_spr __uncached,
-                  video_c_alt __uncached, video_c_full __uncached;
 static uint32_t _uploaded_bg[64];            /* pool page version in VDP2 VRAM */
 static uint32_t _uploaded_spr[64];           /* pool page version in VDP1 VRAM */
 static uint16_t _map_buf[64 * 64] __aligned(16);
@@ -276,13 +270,51 @@ video_text_line(int row, int col, const char *s)
         }
 }
 
-void
-video_text_clear(int row, int col, int n)
+/* Is this column black (16:15: the borders, and the picture's first column if the game hides it)? */
+static int
+_text_black(int col)
 {
-        volatile uint16_t *map = (volatile uint16_t *)TEXT_MAP;
+        return !_wide && (col < 4 || col >= 36 || (col == 4 && _clip_shown > 0));
+}
 
-        for (; n > 0 && col < TEXT_COLS; n--, col++)
-                map[row * 64 + col] = _text_pnd(' ');
+/* Boxes over the game, made by ui_panel. Both begin at other places in 4:3 (statistics 136, message 8) and in
+ * 16:15 (104, and 24: a little in the border). A message is level with the statistics, and above them only
+ * if it is too long to stand beside them. */
+void
+video_panel(int which, const uint32_t *cells, int w, int stats)
+{
+        static int old_at, old_w;                    /* the message on the screen */
+        const uint32_t c = PANEL_CHAR + (which ? UI_PANEL_W * UI_PANEL_H : 0);
+        volatile uint32_t *d = (volatile uint32_t *)(FONT + (c - FONT_CHAR) * 32u);
+        volatile uint16_t *const map = (volatile uint16_t *)TEXT_MAP;
+        const int col = which ? (_wide ? 1 : 3) : (_wide ? 39 : 35) - w;
+        const int at = (which && stats && w > (_wide ? 15 : 9) ? 25 : 27) * 64 + col;
+        int i, x;
+
+        if (which) {
+                for (i = 0; i < old_w * UI_PANEL_H; i++) {
+                        x = i % old_w;
+                        map[old_at + i / old_w * 64 + x] = _text_pnd(_text_black(col + x) ? 1 : ' ');
+                }
+                old_at = at;
+                old_w = w;
+        }
+        for (i = 0; i < (w ? UI_PANEL_W * UI_PANEL_H * 8 : 0); i++) {
+                uint32_t v = cells[i];
+                if (which && _text_black(col + i / 8 % UI_PANEL_W)) {
+                        /* over the black nothing may show at its corners: colour 0 -> 4 */
+                        uint32_t k;
+                        for (k = 0; k < 32; k += 4)
+                                if ((v >> k & 15u) == 0)
+                                        v |= 4u << k;
+                }
+                d[i] = v;
+        }
+        for (i = 0; i < UI_PANEL_W * UI_PANEL_H; i++) {
+                x = i % UI_PANEL_W;
+                if (x < w)
+                        map[at + i / UI_PANEL_W * 64 + x] = PND(PANEL_PAL, c + (uint32_t)i);
+        }
 }
 
 static void
@@ -433,8 +465,10 @@ video_init(const uint16_t *nes_rgb555, ppu_page_t *pool, const uint8_t *pool_mem
                 for (i = 0; i < 8; i++)
                         b[i] = 0;
         }
-        *(volatile uint16_t *)VDP2_CRAM_MODE_0_OFFSET(1, TEXT_PAL, 1) = RGB1555(1, 31, 31, 31).raw;
-        *(volatile uint16_t *)VDP2_CRAM_MODE_0_OFFSET(1, TEXT_PAL, 2) = RGB1555(1, 0, 0, 0).raw;
+        *(volatile uint16_t *)VDP2_CRAM_MODE_0_OFFSET(1, TEXT_PAL, 1) = RGB1555(0, 31, 31, 31).raw;
+        *(volatile uint16_t *)VDP2_CRAM_MODE_0_OFFSET(1, TEXT_PAL, 2) = RGB1555(0, 0, 0, 0).raw;
+        for (i = 0; i < 16; i++)
+                ((volatile uint16_t *)VDP2_CRAM_MODE_0_OFFSET(1, PANEL_PAL, 0))[i] = ui_panel_colours[i];
 
         /* Empty text map and NBG0 maps */
         {
@@ -511,6 +545,22 @@ video_set_wide(int on)
         _wide = on != 0;
 }
 
+/* the scan line being shown: 0-239, or more in the vertical blank */
+static uint32_t
+_scan_line(void)
+{
+        (void)VDP2_REG16(0x002);                     /* EXTEN: reading it latches the counters */
+        return VDP2_REG16(0x00A) & 0x1FFu;           /* VCNT */
+}
+
+static void
+_next_field(void)
+{
+        const uint32_t f = _field;
+        while (_field == f) {
+        }
+}
+
 /* 640 dots a line (VDP1 with 8 bits a pixel) or 320 (16 bits): dark for four fields, until
  * both of VDP1's pictures were wiped in the new format. No game runs meanwhile. */
 static void
@@ -523,9 +573,7 @@ _res_set(int hi)
         _hires = hi;
         VDP2_REG16(0x000) = (uint16_t)(0x0010 | (hi ? 2 : 0));     /* TVMD: off, 240 lines */
         for (n = 0; n < 4; n++) {
-                const uint32_t f = _field;
-                while (_field == f) {
-                }
+                _next_field();
                 if (n != 0)
                         continue;
                 _vdp1_format(hi);
@@ -561,6 +609,7 @@ video_menu_on(const uint16_t colours[256])
                 _text_column(i, ' ');
         for (i = 0; i < 256; i++)
                 cram[i] = colours[i];
+        _next_field();                               /* (or only the lower part is seen at first) */
         VDP2_REG16(0x028) = 0x0012;                  /* CHCTLA: NBG0 a bitmap, 512 x 256, 256 colours */
         VDP2_REG16(0x02C) = 0;                       /* BMPNA */
         VDP2_REG16(0x03C) = 0;                       /* MPOFN: from bank A0 on */
@@ -575,18 +624,33 @@ video_menu_on(const uint16_t colours[256])
         VDP2_REG16(0x020) = 0x0003;                  /* BGON */
 }
 
-/* A part of it, from a picture with 320 dots a row */
+/* A part of it, from a picture with 320 dots a row. A large one takes most of a field: it is
+ * written right behind the lines that the TV is being sent, and so never seen half done. */
 void
 video_menu_copy(const uint8_t *from, int x, int y, int w, int h)
 {
-        const int x1 = (x + w + 3) & ~3;
+        const int x0 = x & ~15, x1 = (x + w + 15) & ~15;
+        const bool behind = _menu && h > 40;
+        uint32_t f;
 
-        x &= ~3;
+        if (behind)
+                while (_scan_line() >= 240u) {       /* (the vblank) */
+                }
+        f = _field;
         for (; h > 0; h--, y++) {
-                const uint32_t *s = (const uint32_t *)(const void *)(from + y * 320 + x);
-                volatile uint32_t *d = (volatile uint32_t *)(CELLS + (uint32_t)(y * 512 + x));
-                for (w = x; w < x1; w += 4)
-                        *d++ = *s++;
+                const uint32_t *s = (const uint32_t *)(const void *)(from + y * 320 + x0);
+                volatile uint32_t *d = (volatile uint32_t *)(CELLS + (uint32_t)(y * 512 + x0));
+                if (behind)
+                        while (_field == f && _scan_line() <= (uint32_t)y) {
+                        }
+                for (x = x0; x < x1; x += 16, s += 4, d += 4) {
+                        d[0] = s[0];
+                        d[1] = s[1];
+                        d[2] = s[2];
+                        d[3] = s[3];
+                }
+        }
+        while (behind && _field == f) {              /* what is copied next belongs to it */
         }
 }
 
@@ -596,6 +660,7 @@ _menu_off(void)
         if (!_menu)
                 return;
         _menu = 0;
+        _next_field();
         VDP2_REG16(0x020) = 0x0002;                  /* BGON: NBG1 only */
         VDP2_REG16(0x028) = 0;                       /* CHCTLA: cells of 16 colours */
         VDP2_REG16(0x09A) = 0x0006;                  /* SCRCTL: NBG0: X and Y for each line */
@@ -654,7 +719,9 @@ video_game_begin(void)
         VDP1_REG16(0x02) = 0x0003;      /* FBCR: change when told to: once now */
         _swap = 2;
         _game = 1;
-        VDP2_REG16(0x020) = 0x0003;                  /* BGON: NBG0 + NBG1 */
+        /* (NBG0 stays off until there is a frame of this game: _show_pending. What is in VRAM now
+         * is the last game's map and the menu's picture) */
+        VDP2_REG16(0x020) = 0x0002;                  /* BGON: NBG1 only */
 }
 
 void
@@ -730,7 +797,6 @@ _need_page_bg(const uint8_t *dp)
         if (_uploaded_bg[idx] != ver) {
                 _upload_vram((volatile uint32_t *)(CELLS + idx * 2048), idx);
                 _uploaded_bg[idx] = ver;
-                video_c_bg++;
                 if (_hires && _again_in - _again_out < 64u) {
                         _again[_again_in & 63u] = (uint8_t)idx;
                         _again_in = _again_in + 1;
@@ -747,7 +813,6 @@ _need_page_spr(const uint8_t *dp)
         if (_uploaded_spr[idx] != ver) {
                 _upload_vram((volatile uint32_t *)VDP1_VRAM(V1_CHARS + idx * 2048), idx);
                 _uploaded_spr[idx] = ver;
-                video_c_spr++;
         }
         return idx;
 }
@@ -1088,7 +1153,6 @@ _build_map(int32_t s, const ppu_frame_t *f, const ppu_line_state_t *ls)
                 return;
         }
 
-        video_c_full = 1;
         if (!_buf_again(f, ls)) for (q = 0; q < 4; q++) {
                 uint16_t *base = m + (q >> 1) * 32 * 64 + (q & 1) * 32;
                 for (row = 0; row < 30; row++) {
@@ -1406,7 +1470,6 @@ video_build(const ppu_frame_t *f)
         st = &_slot[s];
         _building = s;
         _ws_now++;
-        video_c_bg = video_c_spr = video_c_alt = video_c_full = 0;
 
         /* Resolve each scanline's recorded state and loopy v without copying
          * full 44-byte ppu_line_state_t structs (keeps the slave cache hot). */
@@ -1454,7 +1517,6 @@ video_build(const ppu_frame_t *f)
                 for (q = 0; q < 4; q++)
                         for (row = 0; row < 30; row++)
                                 if (_rowseen2[q][row]) {
-                                        video_c_alt++;
                                         _draw_row_v(am + (q >> 1) * 32 * 64 + (q & 1) * 32 + row * 64,
                                                     f->ciram + _rown2[q][row] * 0x400, row,
                                                     _rowp2[q][row], _rowa2[q][row], _rowm2[q][row]);
@@ -1687,14 +1749,6 @@ video_build(const ppu_frame_t *f)
         scu_dma_transfer_wait(1);
 }
 
-/* the scan line being shown: 0-239, or more in the vertical blank */
-static uint32_t
-_scan_line(void)
-{
-        (void)VDP2_REG16(0x002);                     /* EXTEN: reading it latches the counters */
-        return VDP2_REG16(0x00A) & 0x1FFu;           /* VCNT */
-}
-
 /* VDP1: wipe this rectangle, then the list at `to` */
 static void
 _wipe_then(int x0, int y0, int x1, int y1, uint32_t to)
@@ -1864,6 +1918,8 @@ _show_pending(void)
                 }
                 _clip_shown = st->left_clip;
         }
+        if (_shown < 0)
+                VDP2_REG16(0x020) = 0x0003;          /* BGON: NBG0 too: the game's first frame */
         _shown = s;
         _pending = -1;
         video_flips++;

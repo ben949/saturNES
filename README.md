@@ -16,16 +16,18 @@ DISCLAIMER: This emulator has not been thorougly tested even on hardware, and em
 
 | Saturn pad | Does |
 |---|---|
-| B or C | NES A (disk games: only B) |
+| B | NES A |
 | A | NES B |
-| Y | Select |
+| C | Select |
 | Start | Start |
-| R + X | Save state |
-| R + Y | Load state |
-| X + Z | Switch disk sides (disk games) |
-| C (disk games) | Noise into the Famicom's microphone, for example against Pols Voice in Zelda |
-| L + R | Statistics on / off |
+| Y (disk games) | Noise into the Famicom's microphone, for example against Pols Voice in Zelda |
+| X, Z, L, R | Nothing on their own |
+| Z + C | Save state |
+| Z + Start | Load state |
+| L + R (disk games) | Switch disk sides |
 | A + B + C + Start | Save, and back to the game list |
+
+The combinations need not be exact: the buttons can be pressed in any order, and Z may be let go a moment before the other one is pressed. While Z is held, C and Start do not reach the game.
 
 ## Menus
 
@@ -33,13 +35,13 @@ DISCLAIMER: This emulator has not been thorougly tested even on hardware, and em
 |---|---|
 | Up, down | Choose a game on the page |
 | L, R | Turn the page |
-| A or Start | Start the game, or open the folder |
+| A | Start the game, or open the folder |
 | B | Back to the folder before |
 | C | Saves |
 | X | Settings |
 | Y + Z (in every menu) | Exit to the Saturn's CD player. On a SAROO, Start there goes back to the SAROO's menu |
 
-In the list of saves, L and R move a page up or down, and A deletes a save (it asks first).
+In the list of saves, L and R move a page up or down, and A deletes a save (it asks first: A is yes, B is no). In the settings, A changes the chosen line and B goes back.
 
 ## Settings
 
@@ -48,6 +50,9 @@ Press X in the game list. Settings are kept with the saves, and count from the n
 | Setting | Values |
 |---|---|
 | Screen | **4:3** (default): the picture fills the screen, as on a TV. **16:15**: pixel perfect, every NES pixel is one Saturn pixel, with borders left and right |
+| Sound | **On** (default) or **Off**: the sound of the games |
+| Menu SFX | **On** (default) or **Off**: the click of the buttons in the menus |
+| Statistics | **Off** (default) or **On**: a small line over the game: pictures shown per second; load of the main CPU, then of the second CPU (average / longest picture, in percent of the time there is); how many pictures came late. Red is what is not right |
 
 ## Saving: leave the game before you switch off!
 
@@ -61,7 +66,7 @@ Saves go to a backup cartridge if there is one, otherwise to the Saturn's own me
 
 On a SAROO the saves are in its 8 MB memory for all programs (`SAROO/SS_MEMS.BIN` on the SD card), which has room for 448 saves and states. Saves from older versions of saturNES, which had only 64 KB, are copied there once; the old ones stay where they were (`SS_SAVE.BIN`).
 
-This goes for battery saves and Famicom Disk System saves. Save states (R + X) are written straight away.
+This goes for battery saves and Famicom Disk System saves. Save states (Z + C) are written straight away.
 
 ## Which cartridge do I need?
 

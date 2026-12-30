@@ -100,6 +100,8 @@ static uint32_t jcode_all(void)
 /* (see "blocks without a place in the table") */
 typedef struct { uint32_t key, code; } rside_t;   /* key: offset in the ROM | 8 KB window << 20 | most cycles << 22; 0: free */
 static rside_t *rside;
+static rside_t *store;                       /* (see "the store") */
+static uint32_t store_n;
 static uint32_t rside_n;
 static uint8_t *jram;                        /* 0: a cartridge game */
 static cpu6502_t *jcpu;
@@ -392,6 +394,8 @@ void cpu_sh2_jit_init(cpu6502_t *c, const uint8_t *rom, uint32_t size)
         jtab[i].hits = 0;
     }
     op_info_init();
+    store_n = 0;
+    store = 0;
     jcpu = c;
     jcode_used = 0;
     jcur = 0;
@@ -626,6 +630,134 @@ static __attribute__((noinline)) int rside_take(jent_t *e, uint32_t host, uint32
 }
 #pragma GCC pop_options
 
+/* ---- Cartridge games: the store ----
+ * All code that is found before the game starts does not fit in the code space, and most of it would
+ * not be needed there. What does not go there is translated all the same, and kept in slow memory
+ * (low work RAM, or a cartridge's), with its size before it. When the game comes to it, it is copied
+ * to the code space as if it had just been made: a quarter of the time. It stays in the store, so
+ * that after a flush it is there again. (Blocks can be anywhere: they are not linked yet, and all
+ * else in them is relative or absolute.) First the index, as rside, then the blocks. */
+#define STORE_LEAST 0x18000u                 /* bytes that a piece must have */
+#define STORE_BLOCK (BLOCK_MAXI * 32u + 24u) /* longs that the longest block takes */
+static uint32_t store_mask;
+static uint32_t *store_at, *store_end, *store_at2, *store_end2;
+static uint8_t store_quarter;
+/* Two pieces of memory, 8-byte aligned (the faster one first), or none */
+void cpu_sh2_jit_store(void *mem, uint32_t bytes, void *more, uint32_t more_bytes)
+{
+    uint32_t n = 1024, i;
+    store = 0;
+    store_n = 0;
+    if (bytes < STORE_LEAST) {
+        mem = more;
+        bytes = more_bytes;
+        more_bytes = 0;
+    }
+    if (bytes < STORE_LEAST)
+        return;
+    if (more_bytes < STORE_LEAST)
+        more_bytes = 0;
+    while (n * 64u < bytes + more_bytes && n < 8192u)
+        n <<= 1;
+    store = mem;
+    store_mask = n - 1u;
+    store_at = (uint32_t *)(void *)(store + n);
+    store_end = store_at + (bytes - n * sizeof(rside_t)) / 4u;
+    store_at2 = more;
+    store_end2 = store_at2 + more_bytes / 4u;
+    for (i = 0; i < n; i++)
+        store[i].key = 0;
+}
+#pragma GCC push_options
+#pragma GCC optimize ("Os")
+static int store_full(void)
+{
+    if (!store || store_n >= (store_mask + 1u) / 4u * 3u)
+        return 1;
+    if (store_at + STORE_BLOCK > store_end) {        /* on into the second piece */
+        store_at = store_at2;
+        store_end = store_end2;
+        store_end2 = store_at2;
+    }
+    return store_at + STORE_BLOCK > store_end;
+}
+/* the block that was just made, `words` long */
+static void store_put(const jent_t *e, uint32_t words)
+{
+    const uint32_t key = rside_key(e->host, e->pc);
+    const uint32_t *f = (const uint32_t *)e->code;
+    uint32_t i = (key * 0x9E3779B1u) >> 16 & store_mask, n = words / 2u;
+    if (!key || e->max > 0x3FFu)
+        return;
+    while (store[i].key)
+        i = (i + 1u) & store_mask;
+    store[i].key = key | (uint32_t)e->max << 22;
+    store[i].code = (uint32_t)store_at;
+    store_n++;
+    *store_at++ = n;
+    while (n--)
+        *store_at++ = *f++;
+}
+#pragma GCC pop_options
+
+/* Room for so many words in the code space: its place (jcode_used is there), 0: there is none */
+static __attribute__((noinline)) uint16_t *code_room(uint32_t words, int may_flush)
+{
+    if (jcode_used + words > jcap) {
+        uint32_t nx = jcur + 1;
+        while (nx < 3 && jarena_words[nx] < words)
+            nx++;                                /* (an arena may be absent) */
+        if (nx < 3) {
+            jcur = nx;                           /* on into the next arena */
+            jcode_used = 0;
+        } else {
+            if (!may_flush)
+                return 0;
+            flush_all();
+            if (cpu_sh2_jit_purge)
+                cpu_sh2_jit_purge();
+        }
+    }
+    return &jbuf[jcode_used];
+}
+/* the block for host / pc from the store into the code space */
+static __attribute__((noinline)) int store_get(jent_t *e, uint32_t host, uint32_t pc, int may_flush)
+{
+    const uint32_t key = rside_key(host, pc);
+    uint32_t i = (key * 0x9E3779B1u) >> 16 & store_mask, v, n;
+    const uint32_t *f;
+    uint32_t *t;
+    if (!key)
+        return 0;
+    while (((v = store[i].key) & 0x3FFFFFu) != key) {
+        if (!v)
+            return 0;
+        i = (i + 1u) & store_mask;
+    }
+    f = (const uint32_t *)store[i].code;
+    n = *f++;
+    t = (uint32_t *)(void *)code_room(n * 2u, may_flush);
+    if (!t)
+        return 0;
+    e->host = host;                          /* (a flush clears it) */
+    e->pc = (uint16_t)pc;
+    e->hits = 0;
+    e->max = (uint16_t)(v >> 22);
+    e->code = t;
+    jcode_used += n * 2u;
+    if (n & 1u)
+        *t++ = *f++;
+    for (n >>= 1; n; n--) {
+        const uint32_t a = f[0], b = f[1];
+        f += 2;
+        t[0] = a;
+        t[1] = b;
+        t += 2;
+    }
+    purge_range(e->code, (uint32_t)((uint8_t *)t - (const uint8_t *)e->code));
+    return 1;
+}
+
 static int translate(cpu6502_t *c, const uint8_t *host, uint16_t pc0, jent_t *e, int may_flush)
 {
     static ins_t ins[BLOCK_MAXI];
@@ -660,6 +792,14 @@ static int translate(cpu6502_t *c, const uint8_t *host, uint16_t pc0, jent_t *e,
     e->hits = 0;
     e->code = 0;
     e->max = 0xFFFF;
+    if (store_n && store_quarter < 4u && store_get(e, (uint32_t)host, pc0, may_flush)) {
+        if (++store_quarter == 4u)           /* (four of them take as long as a translation) */
+            store_quarter = 0;
+        else
+            cpu_sh2_jit_budget++;
+        cpu_sh2_jit_blocks++;
+        return 1;
+    }
     if (host >= rom_lo && host < rom_hi)
         end = rom_hi;
     else if (rom2_lo && host >= rom2_lo && host < rom2_hi)
@@ -740,23 +880,10 @@ static int translate(cpu6502_t *c, const uint8_t *host, uint16_t pc0, jent_t *e,
         uint32_t words = 40;
         for (i = 0; i < n; i++)
             words += IN_O(&ins[i]) ? 64u : cpu_sh2_jit_tpl[ins[i].h[0]].bytes / 2u + 4u;
-        if (jcode_used + words > jcap) {
-            uint32_t nx = jcur + 1;
-            while (nx < 3 && jarena_words[nx] < words)
-                nx++;                            /* (an arena may be absent) */
-            if (nx < 3) {
-                jcur = nx;                       /* on into the next arena */
-                jcode_used = 0;
-            } else {
-                if (!may_flush)
-                    return 0;
-                flush_all();
-                if (cpu_sh2_jit_purge)
-                    cpu_sh2_jit_purge();
-                e->host = (uint32_t)host;
-                e->pc = pc0;
-            }
-        }
+        if (!code_room(words, may_flush))
+            return 0;
+        e->host = (uint32_t)host;            /* (a flush clears it) */
+        e->pc = pc0;
     }
     out = &jbuf[jcode_used];
 
@@ -938,15 +1065,23 @@ int cpu_sh2_ram_ahead(void)
 int cpu_sh2_jit_ahead(const uint8_t *host, uint32_t pc, uint32_t room, uint32_t *last)
 {
     cpu6502_t *const c = jcpu;
-    const uint32_t start = c->sh2_start, slim = c->sh2_lim;
+    const uint32_t start = c->sh2_start, slim = c->sh2_lim, used = jcode_used, cur = jcur;
     jent_t *e = pair_of((uint32_t)host), none;
-    int r;
-    if (!c->sh2_jtab || jcode_words() + 1024u > jcode_all() / 16u * room)
+    int r, away = 0;
+    if (!c->sh2_jtab)
         return -1;
     if (e[0].code)
         e++;
     if (e->code) {                           /* (not in place of another) */
-        if (!rside || rside_n >= RS_N - 128u)
+        none.host = 0;
+        none.code = 0;
+        e = &none;
+        away = !rside || rside_n >= RS_N - 128u;
+    }
+    if (jcode_words() + 1024u > jcode_all() / 16u * room)
+        away = 1;
+    if (away) {
+        if (store_full())
             return -1;
         none.host = 0;
         none.code = 0;
@@ -954,10 +1089,18 @@ int cpu_sh2_jit_ahead(const uint8_t *host, uint32_t pc, uint32_t room, uint32_t 
     }
     c->sh2_start = 0x8000u;
     c->sh2_lim = 0x10000u;
+    store_quarter = 4;                       /* (not from the store) */
     r = translate(c, host, (uint16_t)pc, e, 0);
+    store_quarter = 0;
     *last = jahead_last;
-    if (r && e == &none)
+    if (away) {                              /* to the store: its place in the code space is free again */
+        if (r)
+            store_put(e, jcur == cur ? jcode_used - used : jcode_used);
+        jcode_used = used;
+        jcur = cur;
+    } else if (r && e == &none) {
         (void)rside_put(e);
+    }
     c->sh2_start = start;
     c->sh2_lim = slim;
     return r;

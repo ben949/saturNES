@@ -24,12 +24,14 @@
  * it changed.
  * The same for what a disk game wrote to its disk.
  *
- * Controls (Saturn -> NES): B, C = A   A, X = B   Y, Z = Select
- *                           Start = Start
+ * Controls (Saturn -> NES): B = A   A = B   C = Select   Start = Start
+ *                           Y = noise at the microphone (disk games)
+ *                           Z + C = save a state, Z + Start = load it
+ *                           L + R = the disk's other side (disk games)
  *                           A+B+C+Start = save, back to the list
  *                           Reset button = save, restart the console
  *                           Y + Z in the menus = to the console's CD player
- *                           L + R = show/hide the frame-rate counter
+ * Each thing has one button only (_read_pad, _combos).
  */
 #include <yaul.h>
 
@@ -58,6 +60,7 @@
 #define ROM_BUFFER      ((uint8_t *)LWRAM(0))        /* low work RAM: the ROM file */
 #define SAVE_WORK       ((void *)LWRAM(0xE0000))       /* packer tables, 88 KB */
 #define ROM_MAX         0xC0000
+#define STORE_MOST      0x100000u                    /* of a cartridge's RAM, for blocks of translated code */
 #define CART_RAM_CACHED   0x02400000UL
 #define CART_RAM_UNCACHED 0x22400000UL
 #define CART_RAM_MAX_MB   12u
@@ -303,7 +306,6 @@ __asm__(
 "       .align 2\n"
 "5:     .long _saturnes_mexc\n"
 "6:     .long _saturnes_mreport\n");
-static uint16_t _snd_max;                        /* longest sound render, FRT ticks */
 static volatile uint32_t _st_master __uncached, _st_slave __uncached; /* % of a frame */
 static volatile uint32_t _dropped __uncached;
 /* longest frame of the last second (FRT ticks): master's emulation, slave's
@@ -312,19 +314,10 @@ static volatile uint32_t _m_max __uncached, _s_max __uncached;
 static uint32_t _m_wait;                  /* master time spent waiting for the slave */
 static uint16_t _frame_t0;                /* FRT ticks when this frame started */
 static volatile uint32_t _st_mmax __uncached, _st_smax __uncached;
-static uint32_t _m_wmax;                  /* longest wait for the slave, last second */
-static uint32_t _st_wmax;                 /* the same, as % of a field */
-static volatile uint32_t _st_tr __uncached;       /* most code translated in a frame */
-/* slave-side work of the last built frame: pattern pages uploaded to VRAM
- * (bg, sprite), rows drawn into the second map, and 1 if the whole map was
- * rebuilt (see video.c: video_c_*) */
-extern volatile uint32_t video_c_bg, video_c_spr, video_c_alt, video_c_full;
-static uint32_t _st_bg, _st_spr, _st_alt, _st_full, _st_snd;
 
 static volatile uint32_t _vblank_count __uncached;
 static volatile uint32_t _fps __uncached;          /* NES frames emulated per second */
 static volatile uint32_t _fps_shown __uncached;    /* new frames displayed per second */
-static volatile bool _show_fps __uncached = false;
 static volatile bool _in_game __uncached = false;
 
 /* ---- Frame data ---- */
@@ -542,7 +535,6 @@ _slave_entry(void)
                 if (_vjob >= 0 && !snd_due && video_slot_free()) {
                         snd_due = true;
                 } else if (_snd_owner == 0) {
-                        const uint16_t s0 = _frt();
                         snd_due = false;
                         if (snd_away) {
                                 cpu_cache_purge();   /* the master ran the sound */
@@ -550,11 +542,6 @@ _slave_entry(void)
                         }
                         _s_where = 4;
                         _snd_render();
-                        {
-                                const uint16_t d = (uint16_t)(_frt() - s0);
-                                if (d > _snd_max)
-                                        _snd_max = d;
-                        }
                 } else {
                         snd_due = false;
                         snd_away = true;
@@ -978,6 +965,13 @@ _snd_reset(void)
         _snd_apu_pending = 0;
         SND_CTRL16(SC_HEAD) = 0;
         SND_CTRL16(SC_CMD) = 0;
+}
+
+/* The sound chip's master volume: all of it, or nothing (a game with "Sound" off: it is all made as usual) */
+static void
+_snd_volume(bool on)
+{
+        *(volatile uint16_t *)0x25B00400UL = on ? 0x020F : 0x0200;       /* (0x0200: 512 KB of sound RAM) */
 }
 
 /* The DMC's DAC level as a 16-bit sample value: the NES mixer's own curve,
@@ -2008,7 +2002,6 @@ _save_load(const game_t *g, uint8_t *ram)
         return len != 0 && save_unpack(_packed, len, ram) == 0;
 }
 
-static volatile int32_t _last_save_rc __uncached = -1;  /* -1: none yet */
 
 /* Write `len` bytes at data (with room after them for padding up to
  * `room` bytes) as backup memory file `name`. */
@@ -2055,8 +2048,7 @@ _bup_put_on(bup_device_t dev, const char *name, const char *comment, uint8_t *da
         d.language = BUP_LANG_ENGLISH;
         d.date = 0;
         d.data_size = len;
-        _last_save_rc = bup_write(dev, &d, data, BUP_WRITE_MODE_OVERWRITE);
-        return _last_save_rc == BUP_OK;
+        return bup_write(dev, &d, data, BUP_WRITE_MODE_OVERWRITE) == BUP_OK;
 }
 
 /* Where the file is already, or on the cartridge; if there is no room, on the other one */
@@ -2171,6 +2163,15 @@ _show_status(const char *title, const char *line)
         _canvas_show();
 }
 
+/* What the settings screen sets (kept: see _settings_load) */
+static struct {
+        uint8_t wide;                    /* 1 "4:3": stretched to the full width; 0 "16:15": square pixels */
+        uint8_t mute;                    /* 1: no sound in games */
+        uint8_t no_click;                /* 1: no click in the menus */
+        uint8_t stats;                   /* 1: the statistics over a game */
+        uint8_t moved;                   /* the saves of the internal memory are here too */
+} _settings;
+
 /* The click of a button: a slot that the sound driver does not use, and a place in sound RAM
  * that is made anew for each game (its DMC samples) */
 #define CLICK_SLOT      ((volatile uint16_t *)(0x25B00000UL + 31u * 0x20u))
@@ -2191,6 +2192,8 @@ _click(void)
         };
         int i;
 
+        if (_settings.no_click)
+                return;
         _click_off();
         for (i = 0; i < 200; i++)                /* (it takes a sample or two) */
                 (void)CLICK_SLOT[0];
@@ -2341,10 +2344,6 @@ _saves_screen(void);
 #define SETTINGS_FILE   "SATNES_CFG"
 #define SETTINGS_BYTES  64
 
-static struct {
-        uint8_t wide;                    /* 1 "4:3": stretched to the full width; 0 "16:15": square pixels */
-        uint8_t moved;                   /* the saves of the internal memory are here too */
-} _settings;
 #define SMALL_POOL 48                    /* tile pages with a big PRG ROM: more space for translated code */
 
 static void
@@ -2355,6 +2354,7 @@ _settings_load(void)
         uint32_t len;
 
         _settings.wide = 1;
+        _settings.mute = _settings.no_click = _settings.stats = 0;
         if (!_bup_where(SETTINGS_FILE, &dev, &len) || len != SETTINGS_BYTES ||
             bup_read(dev, SETTINGS_FILE, b) != BUP_OK)
                 return;
@@ -2366,6 +2366,9 @@ _settings_load(void)
         if (b[5] == '4')
                 _settings.wide = b[6] & 1;
         _settings.moved = b[9] & 1;             /* (0 in files from before that) */
+        _settings.stats = b[11] & 1;            /* (this too, and the next) */
+        _settings.mute = b[13] & 1;
+        _settings.no_click = b[14] & 1;
 }
 
 static bool
@@ -2385,6 +2388,9 @@ _settings_save(void)
         _packed[8] = 1;
         _packed[9] = _settings.moved;
         _packed[10] = 1;                        /* (input delay "low", for versions that had that setting) */
+        _packed[11] = _settings.stats;
+        _packed[13] = _settings.mute;
+        _packed[14] = _settings.no_click;
         memset(&d, 0, sizeof(d));
         strncpy(d.filename, SETTINGS_FILE, 11);
         memcpy(d.comment, "saturNES", 8);
@@ -2450,42 +2456,59 @@ _bup_move(void)
         }
 }
 
-/* The list of settings: there is one */
+#define SETTINGS_N      4
+
 static const char *
 _setting_name(int k, const char **right)
 {
-        (void)k;
-        *right = _settings.wide ? "4:3" : "16:15";
-        return "Screen";
+        static const char *const names[SETTINGS_N] = { "Screen", "Sound", "Menu SFX", "Statistics" };
+        const bool on = k == 1 ? !_settings.mute : k == 2 ? !_settings.no_click : _settings.stats;
+
+        *right = k == 0 ? (_settings.wide ? "4:3" : "16:15") : on ? "On" : "Off";
+        return names[k];
 }
 
 static void
 _settings_screen(void)
 {
-        static const char *const about = "4:3 fills the screen, as on a TV. "
-            "16:15 shows square pixels, with borders. For the next game you start.";
+        static const char *const about[SETTINGS_N] = {
+                "4:3 fills the screen, as on a TV. "
+                "16:15 shows square pixels, with borders. For the next game you start.",
+                "The sound of the games",
+                "The click of the buttons in the menus",
+                "A small line over the game: pictures a second, how busy the two CPUs are "
+                "(average / longest picture, in percent), and how many pictures came late."
+        };
+        uint8_t *const value[SETTINGS_N] = {
+                &_settings.wide, &_settings.mute, &_settings.no_click, &_settings.stats
+        };
+        int cursor = 0, mv;
 
         _screen_new(UI_SETTINGS);
         ui_buttons("AChange|BBack");
-        ui_list(_setting_name, 1, 0);
-        ui_info("About This", about);
+        ui_list(_setting_name, SETTINGS_N, 0);
+        ui_info("About This", about[0]);
         while (true) {
                 const uint16_t press = _menu_keys();
 
-                if (press & (PERIPHERAL_DIGITAL_LEFT | PERIPHERAL_DIGITAL_RIGHT |
-                             PERIPHERAL_DIGITAL_A | PERIPHERAL_DIGITAL_C)) {
-                        _settings.wide ^= 1;
+                if (press & PERIPHERAL_DIGITAL_A) {
+                        *value[cursor] ^= 1;
                         video_set_wide(_settings.wide);
                         _settings_changed = true;
-                        ui_list_to(0);
-                        ui_info("About This", about);
-                } else if (press & (PERIPHERAL_DIGITAL_B | PERIPHERAL_DIGITAL_START)) {
+                } else if (press & PERIPHERAL_DIGITAL_B) {
                         const bool save = _settings_changed;
                         _settings_changed = false;
                         if (!save || _settings_save())
                                 return;
                         ui_info("Notice", "Could not save the settings");
+                        continue;
+                } else if ((mv = _menu_move()) != 0) {
+                        cursor = (cursor + mv + SETTINGS_N) % SETTINGS_N;
+                } else {
+                        continue;
                 }
+                ui_list_to(cursor);
+                ui_info("About This", about[cursor]);
         }
 }
 
@@ -2602,7 +2625,7 @@ _saves_screen(void)
                                         _state_of.offset = 0;
                                 confirm = false;
                                 info = reread = true;
-                        } else if (press & (PERIPHERAL_DIGITAL_B | PERIPHERAL_DIGITAL_C)) {
+                        } else if (press & PERIPHERAL_DIGITAL_B) {
                                 confirm = false;
                                 info = true;
                         }
@@ -2677,7 +2700,6 @@ _menu(const char *message)
                         if (_pak_failed())      /* (the next press reads it again) */
                                 message = no_disc;
                         ui_foot(message ? message : _folder_count == 0 ? "No games on this disc"
-                            : kind == 1 ? "X + Z to switch disk side"
                             : _folder != ROOT_FOLDER ? _folder_name : NULL);
                 }
 
@@ -2703,7 +2725,7 @@ _menu(const char *message)
                         ui_list_to(_cursor);
                         kind = -1;
                 }
-                if ((press & (PERIPHERAL_DIGITAL_A | PERIPHERAL_DIGITAL_START)) && _folder_count) {
+                if ((press & PERIPHERAL_DIGITAL_A) && _folder_count) {
                         const uint32_t e = _folder_first + (uint32_t)_cursor;
                         int is_folder;
                         bool ok;
@@ -2734,67 +2756,80 @@ COLD_END
 /* ------------------------------------------------------------------------ */
 /* Running a game                                                           */
 
+/* The first pad's combinations, any order of the buttons. They need not be exact: Z still counts for some fields
+ * after it was let go, and so does each of the four that leave a game. While Z counts, C and Start
+ * belong to the emulator: the game does not see them until they are let go. */
+#define COMBO_Z         12
+#define COMBO_LEAVE     10
+enum { DO_SAVE = 1, DO_LOAD = 2, DO_SIDE = 4, DO_LEAVE = 8 };
+static struct {
+        uint16_t hidden, done;          /* not for the game; have done something: until they are let go */
+        uint8_t since[5];               /* fields since A, B, C, Start, Z were last down */
+} _combo;
+
+static void
+_combos_new(void)
+{
+        memset(_combo.since, 255, sizeof(_combo.since));
+        _combo.hidden = _combo.done = _pad[0].pressed.raw;
+}
+
+/* Once a frame, after the pads were read -> DO_... */
+static uint32_t
+_combos(void)
+{
+        static const uint16_t key[5] = { PERIPHERAL_DIGITAL_A, PERIPHERAL_DIGITAL_B, PERIPHERAL_DIGITAL_C,
+                                         PERIPHERAL_DIGITAL_START, PERIPHERAL_DIGITAL_Z };
+        const uint16_t mine = PERIPHERAL_DIGITAL_C | PERIPHERAL_DIGITAL_START;
+        const uint16_t both = PERIPHERAL_DIGITAL_L | PERIPHERAL_DIGITAL_R;
+        const uint16_t now = _pad[0].pressed.raw;
+        uint32_t i, most = 0;
+
+        for (i = 0; i < 5; i++) {
+                if (now & key[i])
+                        _combo.since[i] = 0;
+                else if (_combo.since[i] < 255)
+                        _combo.since[i]++;
+                if (i < 4 && _combo.since[i] > most)
+                        most = _combo.since[i];
+        }
+        _combo.hidden &= now;
+        _combo.done &= now;
+        if (most < COMBO_LEAVE)
+                return DO_LEAVE;
+        if (_combo.since[4] < COMBO_Z) {
+                const uint16_t press = now & mine & (uint16_t)~_combo.done;
+                _combo.hidden |= now & mine;
+                _combo.done |= now & mine;
+                if (press)
+                        return press & PERIPHERAL_DIGITAL_C ? DO_SAVE : DO_LOAD;
+        }
+        if ((now & both) == both && (_combo.done & both) != both) {
+                _combo.done |= both;
+                return DO_SIDE;
+        }
+        return 0;
+}
+
+/* What the NES gets. One button for each; X, L and R are not the game's */
 static uint8_t
 _read_pad(int port)
 {
-        const uint16_t s = _pad[port].pressed.raw;
+        const uint16_t s = port ? _pad[1].pressed.raw : _pad[0].pressed.raw & (uint16_t)~_combo.hidden;
         uint8_t b = 0;
 
-        /* L and R are the emulator's own buttons: while one is held the
-         * NES sees nothing from this pad (Zelda II pauses on select, which
-         * L+R+Z would otherwise also press) */
-        if (s & (PERIPHERAL_DIGITAL_L | PERIPHERAL_DIGITAL_R))
-                return 0;
-
-        /* (disk games: C is noise at the Famicom's microphone, not A) */
         if (s & PERIPHERAL_DIGITAL_B)     b |= NES_A;
-        if (s & PERIPHERAL_DIGITAL_C) {
-                if (_nes.mapper == 20)
-                        _nes.mic = 1;
-                else
-                        b |= NES_A;
-        }
-        /* (X and Z are the emulator's too: X+Z changes a disk's side) */
         if (s & PERIPHERAL_DIGITAL_A)     b |= NES_B;
-        if (s & PERIPHERAL_DIGITAL_Y)     b |= NES_SELECT;
+        if (s & PERIPHERAL_DIGITAL_C)     b |= NES_SELECT;
         if (s & PERIPHERAL_DIGITAL_START) b |= NES_START;
         if (s & PERIPHERAL_DIGITAL_UP)    b |= NES_UP;
         if (s & PERIPHERAL_DIGITAL_DOWN)  b |= NES_DOWN;
         if (s & PERIPHERAL_DIGITAL_LEFT)  b |= NES_LEFT;
         if (s & PERIPHERAL_DIGITAL_RIGHT) b |= NES_RIGHT;
+        /* (disk games: noise at the Famicom's microphone) */
+        if ((s & PERIPHERAL_DIGITAL_Y) && _nes.mapper == 20)
+                _nes.mic = 1;
         return b;
-}
-
-static bool _jit_on = true;               /* code translation (cpu6502_jit.c) */
-static void *_jit_table;
-
-/* Returns true when the player asked to go back to the list. */
-static bool
-_handle_system_buttons(void)
-{
-        const uint16_t now = _pad[0].pressed.raw;
-        const uint16_t before = _pad[0].previous.pressed.raw;
-        const uint16_t quit = PERIPHERAL_DIGITAL_A | PERIPHERAL_DIGITAL_B |
-            PERIPHERAL_DIGITAL_C | PERIPHERAL_DIGITAL_START;
-        const uint16_t lr = PERIPHERAL_DIGITAL_L | PERIPHERAL_DIGITAL_R;
-        const uint16_t lrz = lr | PERIPHERAL_DIGITAL_Z;
-
-        static bool lr_z;               /* Z was pressed during this L+R */
-
-        /* L+R (let go without Z): stats on/off */
-        if ((now & lr) == lr) {
-                /* L+R+Z: code translation on/off (to compare; shown in the stats) */
-                if ((now & lrz) == lrz && (before & lrz) != lrz) {
-                        _jit_on = !_jit_on;
-                        _nes.cpu.sh2_jtab = _jit_on ? _jit_table : NULL;
-                        lr_z = true;
-                }
-        } else if ((before & lr) == lr) {
-                if (!lr_z)
-                        _show_fps = !_show_fps;
-                lr_z = false;
-        }
-        return (now & quit) == quit && (before & quit) != quit;
 }
 
 COLD_CODE
@@ -2811,6 +2846,7 @@ _stop_pipeline(void)
         video_game_end();
         _in_game = false;
         _snd_reset();
+        _snd_volume(true);                      /* (the menus' click) */
 }
 
 /* A Famicom Disk System disk. Everything stays in work RAM, so it needs no
@@ -2878,6 +2914,7 @@ _load_game(const game_t *g)
         _st_raw = STATE_RAW;
         _st_pack = STATE_PACK;
         _st_pack_max = STATE_PACK_MAX;
+        cpu_sh2_jit_store(NULL, 0, NULL, 0);
         if (g->fds)
                 return _load_fds(g);
 
@@ -2963,12 +3000,13 @@ _load_game(const game_t *g)
                 _nes.ppu.chr_predec_pages = 0;
                 _nes.ppu.chr_predec_lwram = 0;
                 _nes.ppu.chr_predec_lwram_pages = 0;
+                /* what low work RAM holds below 0xC0000: the PRG copy
+                 * (cartridge) or the ROM file (no cartridge) */
+                const uint32_t lw_used = !use_cart ? padded
+                        : (_nes.prg == ROM_BUFFER) ? _nes.prg_size : 0u;
+                uint32_t lw_at = (lw_used + PPU_PAGE_BYTES - 1u) & ~(PPU_PAGE_BYTES - 1u);
+                uint32_t ct_at = use_cart ? (padded + 15u) & ~15u : 0u;
                 if (!_nes.ppu.chr_writable && _nes.chr_size > 0) {
-                        /* what low work RAM holds below 0xC0000: the PRG copy
-                         * (cartridge) or the ROM file (no cartridge) */
-                        const uint32_t lw_used = !use_cart ? padded
-                                : (_nes.prg == ROM_BUFFER) ? _nes.prg_size : 0u;
-                        const uint32_t lw_at = (lw_used + PPU_PAGE_BYTES - 1u) & ~(PPU_PAGE_BYTES - 1u);
                         if (lw_at < ROM_MAX)
                                 ppu_predecode_chr_lwram(&_nes.ppu, _nes.chr, _nes.chr_size,
                                                         ROM_BUFFER + lw_at, ROM_MAX - lw_at);
@@ -2977,7 +3015,7 @@ _load_game(const game_t *g)
                                 ppu_predecode_chr(&_nes.ppu, _nes.chr, _nes.chr_size,
                                                   (uint8_t *)CART_RAM_CACHED, _cart_ram_contig);
                         } else if (use_cart) {
-                                const uint32_t off = (padded + 15u) & ~15u;
+                                const uint32_t off = ct_at;
                                 if (off < _cart_ram_contig)
                                         ppu_predecode_chr(&_nes.ppu, _nes.chr, _nes.chr_size,
                                                           rom_buf + off, _cart_ram_contig - off);
@@ -2986,10 +3024,18 @@ _load_game(const game_t *g)
                                          * 1 MB cart): the rest goes in the second */
                                         ppu_predecode_chr(&_nes.ppu, _nes.chr, _nes.chr_size,
                                                           (uint8_t *)CART_RAM2_CACHED, _cart_ram2);
+                                if (off < _cart_ram_contig && _nes.ppu.chr_predec_pages != 0)
+                                        ct_at = (uint32_t)(_nes.ppu.chr_predec - rom_buf) +
+                                                _nes.ppu.chr_predec_pages * PPU_PAGE_BYTES;
                         }
+                        lw_at += _nes.ppu.chr_predec_lwram_pages * PPU_PAGE_BYTES;
                 }
-                /* (not low work RAM for code: running from there was
-                 * slower on a real Saturn than translating again) */
+                /* What is still free there, then in the cartridge, is for blocks of translated
+                 * code (cpu6502_jit.c, "the store"). They are copied from there, never run there:
+                 * that was slower on a real Saturn than translating again. */
+                cpu_sh2_jit_store(ROM_BUFFER + lw_at, lw_at < ROM_MAX ? ROM_MAX - lw_at : 0u,
+                                  rom_buf + ct_at, !use_cart || ct_at >= _cart_ram_contig ? 0u
+                                  : _cart_ram_contig - ct_at > STORE_MOST ? STORE_MOST : _cart_ram_contig - ct_at);
         }
         return NULL;
 }
@@ -2998,127 +3044,36 @@ COLD_END
 COLD_CODE
 /* Frame counter overlay, on the text layer inside the picture. */
 static void
-_show_stats(bool *on)
+_show_stats(void)
 {
+        static uint32_t cells[UI_PANEL_W * UI_PANEL_H * 8];
         static uint16_t last_waits, last_ticks;
-        char a[64], b[64], c[64], d[64], *p;    /* (longest line ~45 chars) */
+        static uint32_t last_dropped;
         const uint16_t waits = SND_CTRL16(SC_WAITS), ticks = SND_CTRL16(SC_TICKS);
+        const uint32_t fps = _fps < _fps_shown ? _fps : _fps_shown;
+        char text[64], *p = text;
 
-        if (!_show_fps) {
-                if (*on) {
-                        video_text_clear(21, 5, TEXT_COLS - 5);
-                        video_text_clear(22, 5, TEXT_COLS - 5);
-                        video_text_clear(23, 5, TEXT_COLS - 5);
-                        video_text_clear(24, 5, TEXT_COLS - 5);
-                        *on = false;
-                }
-                last_waits = waits;
-                last_ticks = ticks;
-                return;
-        }
-        /* code translation first: a JIT flush, and the most blocks translated
-         * in one frame, say whether the master is short of translated code */
-        {
-                p = ui_add(c, "fl ");
-                p = ui_add_uint(p, cpu_sh2_jit_flushes);
-                p = ui_add(p, " tr ");
-                p = ui_add_uint(p, _st_tr);
-                p = ui_add(p, " ");
-        }
-        /* sound: "waits" = times the sound CPU ran out of frames (the
-         * sound holds for a moment); "snd off" = it stopped running */
-        if (ticks == last_ticks) {
-                /* diagnostics: start-up stage, and whether its loop runs */
-                static uint16_t last_loops;
-                const uint16_t loops = SND_CTRL16(SC_LOOPS);
-                p = ui_add(p, "snd off s");
-                p = ui_add_uint(p, SND_CTRL16(SC_STAGE));
-                p = ui_add(p, loops != last_loops ? " run" : " stop");
-                last_loops = loops;
-        } else {
-                p = ui_add(p, "waits ");
-                p = ui_add_uint(p, (uint16_t)(waits - last_waits));
-                /* sound cpu: busiest moment of the last second, and key
-                 * offs it gave up waiting for */
-                p = ui_add(p, " snd ");
-                p = ui_add_uint(p, SND_CTRL16(SC_BUSY));
-                p = ui_add(p, "%");
-                if (_snd_full) {
-                        p = ui_add(p, " q");
-                        p = ui_add_uint(p, _snd_full);
-                }
-                if (SND_CTRL16(SC_TMO)) {
-                        p = ui_add(p, " t");
-                        p = ui_add_uint(p, SND_CTRL16(SC_TMO));
-                }
-                p = ui_add(p, " r");
-                p = ui_add_uint(p, _cart_ram_mb);
-                p = ui_add(p, "M");
-        }
-        if (_last_save_rc == 0) {
-                p = ui_add(p, " save ok");
-        } else if (_last_save_rc > 0) {
-                p = ui_add(p, " save e");
-                p = ui_add_uint(p, (uint32_t)_last_save_rc);
-        }
-        p = ui_add(p, "     ");
-        *p = 0;
+        /* (colours: ui_panel) */
+        p = ui_add_uint(ui_add(p, fps < 59 ? "\3" : "\2"), fps);
+        p = ui_add(p, "\1 fps\t\1cpu ");
+        p = ui_add_uint(ui_add(p, _st_mmax > 100 ? "\3" : "\2"), _st_master);
+        p = ui_add_uint(ui_add(p, "/"), _st_mmax);
+        p = ui_add_uint(ui_add(p, _st_smax > 100 ? "\t\3" : "\t\2"), _st_slave);
+        p = ui_add_uint(ui_add(p, "/"), _st_smax);
+        /* the sound CPU stopped, or had no frame to play for a moment; pictures dropped; else those that came late */
+        if (ticks == last_ticks)
+                ui_add(p, "\t\3no sound");
+        else if (waits != last_waits)
+                ui_add(p, "\t\3sound");
+        else if (_dropped > last_dropped)     /* a new game starts at 0 again */
+                ui_add_uint(ui_add(p, "\t\3drop "), _dropped - last_dropped);
+        else
+                ui_add_uint(ui_add(p, "\t\1late \2"), video_late);
         last_waits = waits;
         last_ticks = ticks;
-        p = ui_add(a, "fps ");
-        p = ui_add_uint(p, _fps);
-        p = ui_add(p, "/");
-        p = ui_add_uint(p, _fps_shown);
-        /* pacing: delay in fields (0: shown at the next vblank), frames late (total) */
-        p = ui_add(p, " d");
-        p = ui_add_uint(p, (uint32_t)video_delay());
-        p = ui_add(p, " late ");
-        p = ui_add_uint(p, video_late);
-        p = ui_add(p, " drop ");
-        p = ui_add_uint(p, _dropped);
-        /* age of the buttons at the vblank, in 0.1 ms */
-        p = ui_add(p, " pad ");
-        p = ui_add_uint(p, _pad_age / 84u);
-        p = ui_add(p, "     ");
-        *p = 0;
-        /* average load, then the longest frame (% of a field) */
-        p = ui_add(b, "cpu1 ");
-        p = ui_add_uint(p, _st_master);
-        p = ui_add(p, "/");
-        p = ui_add_uint(p, _st_mmax);
-        p = ui_add(p, " cpu2 ");
-        p = ui_add_uint(p, _st_slave);
-        p = ui_add(p, "/");
-        p = ui_add_uint(p, _st_smax);
-        p = ui_add(p, _jit_on ? " jit" : " nojit");
-        /* how long the master waited for the slave to take the frame */
-        p = ui_add(p, " w");
-        p = ui_add_uint(p, _st_wmax);
-        *p = 0;
-        /* slave's drawing work of one frame: pages uploaded (bg, sprite),
-         * rows of the second map, and whether the whole map was rebuilt */
-        p = ui_add(d, "pg ");
-        p = ui_add_uint(p, _st_bg);
-        p = ui_add(p, " sp ");
-        p = ui_add_uint(p, _st_spr);
-        p = ui_add(p, " al ");
-        p = ui_add_uint(p, _st_alt);
-        p = ui_add(p, " mf ");
-        p = ui_add_uint(p, _st_full);
-        /* longest sound render on the slave, % of a field (its share of cpu2) */
-        p = ui_add(p, " snd ");
-        p = ui_add_uint(p, _st_snd);
-        p = ui_add(p, "  ");
-        *p = 0;
-        video_text_clear(21, 5, TEXT_COLS - 5);
-        video_text_clear(22, 5, TEXT_COLS - 5);
-        video_text_clear(23, 5, TEXT_COLS - 5);
-        video_text_clear(24, 5, TEXT_COLS - 5);
-        video_text_line(21, 5, a);
-        video_text_line(22, 5, b);
-        video_text_line(23, 5, c);
-        video_text_line(24, 5, d);
-        *on = true;
+        last_dropped = _dropped;
+        ui_panel(cells, text, 0);
+        video_panel(0, cells, UI_PANEL_W, 0);
 }
 
 static bool
@@ -3134,8 +3089,8 @@ static uint32_t _msg_until;
 static void
 _msg(const char *s)
 {
-        video_text_clear(25, 5, 30);
-        video_text_line(25, 5, s);
+        static uint32_t cells[UI_PANEL_W * UI_PANEL_H * 8];
+        video_panel(1, cells, ui_panel(cells, s, 1), _settings.stats);
         _msg_until = _vblank_count + 120;
 }
 
@@ -3150,7 +3105,7 @@ _save_job_finish(void)
         }
         if (_save_state >= 2) {
                 if (_save_state == 3)
-                        _msg("state kept until power off: no room");
+                        _msg("\3Kept only until power off");
                 _save_state = 0;
                 _reset_off = false;             /* (the backup memory calls switch it on) */
         }
@@ -3161,20 +3116,20 @@ _state_save(const game_t *g)
 {
         uint32_t len;
         if (g->fds && !_fds_diff) {
-                _msg("no states: too many disk sides");
+                _msg("\3No states: too many disk sides");
                 return;
         }
         _save_job_finish();
         len = nes_state_save(&_nes, _st_raw);
         if (len == 0) {
                 _state_of.offset = 0;
-                _msg("no state: too much on the disk");
+                _msg("\3No state: too much on the disk");
                 return;
         }
         _state_len = len;
         _state_set(g);
         _state_packed = state_pack(_st_raw, _state_len, _st_pack, STATE_WORK);
-        _msg("state saved");
+        _msg("State saved");
         if (_state_packed + 256 <= _st_pack_max && _bup_ok) {
                 _save_game = g;
                 _save_state = 1;
@@ -3182,25 +3137,20 @@ _state_save(const game_t *g)
         }
 }
 
-/* Disk games: X+Z changes the side (nes_fds_switch), and what it did is
+/* Disk games: L + R (turn) changes the side (nes_fds_switch), and what it did is
  * shown. Once a frame. */
 static void
-_fds_sides(void)
+_fds_sides(bool turn)
 {
-        const uint16_t xz = PERIPHERAL_DIGITAL_X | PERIPHERAL_DIGITAL_Z;
-        const uint16_t now = _pad[0].pressed.raw;
-        const uint16_t was = _pad[0].previous.pressed.raw;
         int r;
 
-        if ((now & xz) == xz && (was & xz) != xz &&
-            !(now & (PERIPHERAL_DIGITAL_L | PERIPHERAL_DIGITAL_R)) &&
-            !nes_fds_switch(&_nes))
-                _msg("this disk has one side");
+        if (turn && !nes_fds_switch(&_nes))
+                _msg("This disk has one side");
         r = nes_fds_frame(&_nes);
         if (r == 1) {
-                _msg("disk out");
+                _msg("Disk out");
         } else if (r >= 2) {
-                static char line[] = "side A in";
+                static char line[] = "Side A in";
                 line[5] = (char)('A' + r - 2);
                 _msg(line);
         }
@@ -3237,7 +3187,7 @@ static void
 _state_load(const game_t *g)
 {
         if (g->fds && !_fds_diff) {
-                _msg("no states: too many disk sides");
+                _msg("\3No states: too many disk sides");
                 return;
         }
         _save_job_finish();
@@ -3250,7 +3200,7 @@ _state_load(const game_t *g)
                         len = state_unpack(_st_pack, size, _st_raw,
                                            g->fds ? NES_STATE_MAX_FDS : NES_STATE_MAX);
                 if (len == 0) {
-                        _msg("no saved state");
+                        _msg("No saved state");
                         return;
                 }
                 _state_len = len;
@@ -3258,7 +3208,7 @@ _state_load(const game_t *g)
         }
         if (nes_state_load(&_nes, _st_raw, _state_len) != 0) {
                 _state_of.offset = 0;
-                _msg("saved state does not fit this version");
+                _msg("\3Another version's state");
                 return;
         }
         if (g->fds) {
@@ -3271,7 +3221,7 @@ _state_load(const game_t *g)
         _snd_apu_load = _nes.apu;
         _snd_apu_at = _ring_head;
         _snd_apu_pending = 1;
-        _msg("state loaded");
+        _msg("State loaded");
 }
 COLD_END
 
@@ -3318,7 +3268,6 @@ _run_game(const game_t *g)
         uint32_t last_vblank, m_busy = 0, s_mark = 0;
         uint32_t field_from;            /* video_field() - _vblank_count */
         uint32_t flips_mark = video_flips;
-        bool overlay_on = false;
         int i;
 
         _show_status("Loading", g->name);
@@ -3352,8 +3301,6 @@ _run_game(const game_t *g)
         _nes.on_frame = _on_frame;
         _nes.on_dmc_start = _on_dmc_start;
         nes_reset(&_nes);
-        _jit_table = _nes.cpu.sh2_jtab;
-        _nes.cpu.sh2_jtab = _jit_on ? _jit_table : NULL;
         {
                 /* A cartridge game: translate the code that can be found now, before
                  * it starts (about a third of a second), so that fewer frames have to.
@@ -3374,6 +3321,7 @@ _run_game(const game_t *g)
         _dropped = 0;
         cpu_sh2_jit_flushes = 0;
         _snd_reset();
+        _snd_volume(!_settings.mute);
         _snd_waves_exp(_nes.mapper == 85 ? 1 : _nes.mapper == 19 ? 2 : 0);
 
         /* Always keep NES RAM in work ram and preserve the full SH-2 cache. */
@@ -3394,33 +3342,29 @@ _run_game(const game_t *g)
         _fps_vblank_mark = _vblank_count;
         _frames_this_second = 0;
 
+        _combos_new();
         _reset_off = _reset_go = false;
         _reset_n = 0x80;
         while (true) {
                 _m_beat = _m_beat + 1;
                 _m_where = 1;
                 _buttons();
-                if (_handle_system_buttons() || (_reset_go = _reset_pressed()))
-                        break;
                 {
-                        /* R + X: save state, R + Y: load state */
-                        const uint16_t now = _pad[0].pressed.raw;
-                        const uint16_t was = _pad[0].previous.pressed.raw;
-                        if (now & PERIPHERAL_DIGITAL_R) {
-                                if ((now & ~was) & PERIPHERAL_DIGITAL_X)
-                                        _state_save(g);
-                                else if ((now & ~was) & PERIPHERAL_DIGITAL_Y)
-                                        _state_load(g);
-                        }
-                }
-                if (g->fds) {
-                        _fds_sides();
+                        const uint32_t todo = _combos();
+                        if ((todo & DO_LEAVE) || (_reset_go = _reset_pressed()))
+                                break;
+                        if (todo & DO_SAVE)
+                                _state_save(g);
+                        else if (todo & DO_LOAD)
+                                _state_load(g);
+                        if (g->fds)
+                                _fds_sides((todo & DO_SIDE) != 0);
                 }
                 if (_msg_until && (int32_t)(_vblank_count - _msg_until) >= 0) {
-                        video_text_clear(25, 5, 30);
+                        video_panel(1, NULL, 0, _settings.stats);
                         _msg_until = 0;
                 }
-                _nes.mic = 0;                   /* (either pad's C sets it) */
+                _nes.mic = 0;                   /* (either pad's Y sets it) */
                 _nes.pad[0] = _read_pad(0);
                 _nes.pad[1] = _read_pad(1);
 
@@ -3439,8 +3383,6 @@ _run_game(const game_t *g)
                         _m_where = 3;
                         {
                                 uint16_t d = (uint16_t)(_frt() - t0);
-                                if (_m_wait > _m_wmax)
-                                        _m_wmax = _m_wait;
                                 d = (uint16_t)(d - (uint16_t)_m_wait);
                                 _m_wait = 0;
                                 m_busy += d;
@@ -3475,24 +3417,15 @@ _run_game(const game_t *g)
                                 _st_master = m_busy * 100 / span;
                                 _st_mmax = _m_max * 100 / (FRT_PER_SEC / 60);
                                 _st_smax = _s_max * 100 / (FRT_PER_SEC / 60);
-                                _st_wmax = _m_wmax * 100 / (FRT_PER_SEC / 60);
                                 _m_max = 0;
                                 _s_max = 0;
-                                _m_wmax = 0;
-                                _st_tr = cpu_sh2_jit_frame_max;
-                                cpu_sh2_jit_frame_max = 0;
-                                _st_bg = video_c_bg;
-                                _st_spr = video_c_spr;
-                                _st_alt = video_c_alt;
-                                _st_full = video_c_full;
-                                _st_snd = _snd_max * 100u / (FRT_PER_SEC / 60);
-                                _snd_max = 0;
                                 _st_slave = (sb - s_mark) * 100 / span;
                                 s_mark = sb;
                                 m_busy = 0;
                         }
                         _fps_vblank_mark = _vblank_count;
-                        _show_stats(&overlay_on);
+                        if (_settings.stats)
+                                _show_stats();
                 }
         }
 
@@ -3539,7 +3472,6 @@ main(void)
         cpu_dual_comm_mode_set(CPU_DUAL_ENTRY_POLLING);
         cpu_dual_slave_set(_slave_entry);
 
-        _show_status("Starting", NULL);
         save_work(SAVE_WORK);
         _bup_start();
         _settings_load();

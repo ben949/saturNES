@@ -91,6 +91,7 @@ struct nes {
                                 * scroll update early (a PPU write after dot 256) */
     uint8_t   jy;              /* J.Y. Company ASIC (90, 209, 211) */
     uint8_t   sub_mapper;      /* NES 2.0 submapper (0 otherwise) */
+    uint8_t   split_line, split_late; /* scroll_late: the line of a split that was in time; how often it was late since */
     uint32_t  chr_at;          /* CPU cycle of the last CHR bank switch */
     int       mapper;
     const uint8_t *prg;

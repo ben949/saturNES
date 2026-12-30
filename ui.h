@@ -38,8 +38,16 @@ void ui_tick(void);                /* each field: a name that is too long goes r
 /* The box at the right: the text over it, and what is in it */
 void ui_info(const char *head, const char *text);
 
-/* One place that has changed since it was last asked for; 0: none */
+/* The places that have changed, one after the other, in the order they were drawn; 0: that was all. Ask until then */
 int ui_changed(int *x, int *y, int *w, int *h);
+
+/* Over a game: a small dark box, up to UI_PANEL_W x UI_PANEL_H cells of 16 colours (video_panel shows them): the statistics
+ * (fit 0: all of the width), or a message (fit 1: as wide as its text). Returns how many cells wide it is. In the text
+ * \1 is the colour of words, \2 of numbers, \3 of what is wrong, \t the next column */
+#define UI_PANEL_W 22
+#define UI_PANEL_H 2
+extern const uint16_t ui_panel_colours[16];
+int ui_panel(uint32_t *cells, const char *text, int fit);
 
 char *ui_add(char *to, const char *s);        /* s behind `to` -> its new end */
 char *ui_add_uint(char *to, uint32_t v);

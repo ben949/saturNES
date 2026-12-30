@@ -26,7 +26,7 @@
  * - $4032: bit 0 no disk, bit 1 not ready, bit 2 no disk or write protected.
  *   $4033 bit 7: the battery is good.
  *
- * The player changes sides (main.c, X+Z): nes_fds_switch. The disk comes out,
+ * The player changes sides (main.c, L+R): nes_fds_switch. The disk comes out,
  * and FDS_OUT_FRAMES later the next side goes in (games look at $4032 to see
  * the disk go out and come back: Zelda once a frame).
  *

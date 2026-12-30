@@ -2513,6 +2513,25 @@ static __attribute__((noinline)) void eol_early(nes_t *n)
     n->ppu.line_dirty = 1;                   /* (keeps ppu_sync_slow's fast path off it) */
 }
 
+/* Does a write `at` so many cycles into a visible line come after its end (see eol_early)?
+ * sets_v: the second one of $2006. A split that is in time in every frame stays where it is if its
+ * interrupt comes late once: Armadillo's status bar is set at cycle 47-53, but in one frame of a hundred up
+ * to cycle 90. From 82 on the bar would jump a line on a NES as well. */
+static int scroll_late(nes_t *n, int sets_v, uint32_t line, uint32_t at)
+{
+    if (!sets_v)
+        return at >= 90u;
+    if (at < 76u) {
+        n->split_line = (uint8_t)line;
+        n->split_late = 0;
+        return 0;
+    }
+    if (n->split_line != line || at >= 100u || n->split_late >= 4u)
+        return 1;
+    n->split_late++;
+    return 0;
+}
+
 /* $2001 late in a visible line (after the dot-256 increment of v): if it
  * turns rendering on, this line's end did not move v (Battletoads: on at
  * dot 273 of line 14, and its sprite 0 hit needs the line it then lands
@@ -2625,7 +2644,7 @@ __attribute__((noinline)) void nes_scroll_write(nes_t *n, uint32_t r, uint8_t v)
     ppu_sync_hot(n);
     nb = n->next_boundary;
     if (nb - 1u < 240u &&
-        (uint32_t)(n->cpu.cycles - bcycle(n, nb - 1)) >= (r == 6 && p->w ? 76u : 90u))
+        scroll_late(n, r == 6 && p->w, nb - 1u, (uint32_t)(n->cpu.cycles - bcycle(n, nb - 1))))
         eol_early(n);                        /* (see bus_write_low) */
     ppu_fastw_on = 0;
     p->open_bus = v;
@@ -2670,7 +2689,7 @@ static __attribute__((noinline)) void bus_write_low(nes_t *n, uint16_t a, uint8_
             if (r == 1 && nb - 1u < 240u && !ppu_rendering(&n->ppu) != !(v & 0x18))
                 ppu_pal_split(&n->ppu);
             if (nb - 1u < 240u && (r == 0 || r >= 5) &&
-                (uint32_t)(n->cpu.cycles - bcycle(n, nb - 1)) >= (r == 6 && n->ppu.w ? 76u : 90u))
+                scroll_late(n, r == 6 && n->ppu.w, nb - 1u, (uint32_t)(n->cpu.cycles - bcycle(n, nb - 1))))
                 eol_early(n);                /* $2000, $2005-$2007 after dot 270 (v set: see eol_early) */
             else if (r == 1 && nb - 1u < 240u) {
                 const uint32_t c = (uint32_t)(n->cpu.cycles - bcycle(n, nb - 1));
@@ -3441,6 +3460,85 @@ static __attribute__((noinline)) int count_loop_run(nes_t *n, uint16_t pc, uint3
 }
 COLD_END
 
+/*
+ * A wait loop that calls a routine to look: "top: JSR look / JMP top", where look only
+ * reads and compares (Bible Adventures' main loop waits so for its next frame, some
+ * 40 % of the time). What is run is not known from the loop's own bytes, so
+ * the way it goes now is followed, one instruction at a time and each looked at before it
+ * is run: only what idle_ok allows, JSR and RTS, and reads of RAM or ROM. If it comes
+ * back to the top with every register as it was there, the next times round are the same (all that
+ * is written are the return addresses, always the same ones), and they are skipped up to
+ * the deadline. All that runs here is what the game would run, so it can stop anywhere.
+ */
+static struct { uint16_t pc; uint8_t n; } call_no[8];    /* loops seen: how often each led to real work since it last was a wait */
+
+COLD_CODE
+static __attribute__((noinline)) void call_loop_run(nes_t *n, uint16_t pc, uint32_t deadline)
+{
+    cpu6502_t *c = &n->cpu;
+    uint8_t *no;
+    uint32_t i, k, round;
+
+    i = (pc ^ ((uint32_t)pc >> 3)) & 7u;
+    no = &call_no[i].n;
+    if (call_no[i].pc != pc) {
+        call_no[i].pc = pc;
+        *no = 0;
+    }
+    if (*no >= 8 && (n->frame & 31u)) {    /* never was one: seldom tried */
+        c->noidle_map[pc & 0xFF] = (uint8_t)(pc >> 8);
+        return;
+    }
+    if (c->jammed || c->nmi_pending || (c->irq_line && !c->i))
+        return;                              /* (not now) */
+    for (round = 0; round < 3; round++) {
+        const uint8_t a = c->a, x = c->x, y = c->y, s = c->s, p = cpu_get_p(c);
+        const uint32_t from = c->cycles;
+        uint32_t calls = 0, len;
+        if (s < 8)
+            goto work;
+        for (i = 0; i < 32; i++) {
+            const uint8_t op = cpu_peek(c, c->pc);
+            if ((int32_t)(deadline - c->cycles) <= 8)
+                return;                      /* (no instruction may end behind it) */
+            if (op == 0x20) {
+                calls++;
+            } else if (op == 0x60) {
+                if (calls-- == 0)
+                    goto work;
+            } else if (!idle_ok[op]) {
+                goto work;
+            } else if (op_len[op] == 3 && op != 0x4C) {
+                const uint32_t hi = cpu_peek(c, (uint16_t)(c->pc + 2));
+                if (!c->rmap[hi] || (hi < 0x20u && (hi & 7u) == 1u))
+                    goto work;               /* (registers; the stack) */
+            }
+            cpu_step(c);
+            if (c->pc == pc && calls == 0)
+                break;
+        }
+        if (i == 32)
+            goto work;
+        len = c->cycles - from;
+        if (a != c->a || x != c->x || y != c->y || s != c->s || p != cpu_get_p(c))
+            continue;                        /* (the first time: from the code before it) */
+        if ((int32_t)(deadline - c->cycles) > (int32_t)(2 * len)) {
+            k = (deadline - c->cycles) / len - 1;
+            c->cycles += k * len;
+            n->idle_skipped += k * len;
+        }
+        *no = 0;
+        return;
+    }
+work:
+    /* Its work for a frame may just be due: look again next time, but not for ever */
+    if (*no < 8)
+        (*no)++;
+    if (*no >= 3)
+        c->noidle_map[pc & 0xFF] = (uint8_t)(pc >> 8);
+}
+COLD_END
+
 static void loop_stop(nes_t *n, uint32_t target)
 {
     cpu6502_t *c = &n->cpu;
@@ -3559,7 +3657,10 @@ static void loop_stop(nes_t *n, uint32_t target)
         return;
     }
     if (!idle_loop_static(n, pc, &reads_ppu) || idle_loop_start != pc) {
-        c->noidle_map[pc & 0xFF] = (uint8_t)(pc >> 8);
+        if (cpu_peek(c, pc) == 0x20 || cpu_peek(c, (uint16_t)(pc + 2)) == 0x20)
+            call_loop_run(n, pc, target);
+        else
+            c->noidle_map[pc & 0xFF] = (uint8_t)(pc >> 8);
         arm.armed = 0;
         return;
     }
@@ -5514,7 +5615,9 @@ static __attribute__((noinline)) uint8_t oam_busy(nes_t *n)
  * routine may start there. A wrong guess costs some code space, no more: a block belongs to its
  * place in the ROM and its address, and is the one that would be made later on. */
 #define TA_SURE  9u                          /* 16ths of the code space for the first kind, */
-#define TA_MAYBE 7u                          /* and up to where the second kind is tried */
+#define TA_MAYBE 7u                          /* and up to where the second kind is tried; the rest goes to the store */
+#define TA_CALLS 4u
+#define TA_MOST  6000u                       /* blocks (some 3,000 cycles each) */
 typedef struct {
     nes_t *n;
     uint32_t *seen, *q, *m;                  /* a bit for each byte of PRG; the two lists */
@@ -5522,6 +5625,7 @@ typedef struct {
     uint32_t size, unit, flo;                /* 8 KB pieces that are switched together; lowest fixed address */
     uint32_t low16;                          /* 1: $8000-$BFFF is one piece, the rest is not (VRC6) */
     uint32_t bank[4];                        /* mapped after the reset */
+    uint32_t at, slot;                       /* ta_scan: how far; the bank's address */
 } ta_t;
 #define TA_ITEM(off, pc) ((off) | (((pc) >> 13) & 3u) << 24)
 
@@ -5655,10 +5759,52 @@ static void ta_tables(ta_t *t, uint32_t off, uint32_t pc, uint32_t end)
     }
 }
 
+/* does code start at o in bank b, as far as the bytes before it tell? */
+static int ta_begins(const uint8_t *b, uint32_t o)
+{
+    return (o >= 1u && (b[o - 1u] == 0x60 || b[o - 1u] == 0x40)) ||
+           (o >= 3u && (b[o - 3u] == 0x4C || b[o - 3u] == 0x6C) && b[o - 1u] >= 0x80);
+}
+/* A bank: at which address does its code run (0-3: $8000 ... $E000)? From its own calls and jumps to
+ * places in it where a routine begins. 4: it has no code */
+static uint32_t ta_slot(const uint8_t *b)
+{
+    uint32_t count[4] = { 0, 0, 0, 0 }, i, best = 0;
+    for (i = 0; i < 0x1FFDu; i++)
+        if ((b[i] == 0x20 || b[i] == 0x4C) && b[i + 2u] >= 0x80 &&
+            ta_begins(b, (b[i + 1u] | (uint32_t)b[i + 2u] << 8) & 0x1FFFu))
+            count[(b[i + 2u] >> 5) & 3u]++;
+    for (i = 1; i < 4u; i++)
+        if (count[i] > count[best])
+            best = i;
+    return count[best] >= TA_CALLS ? best : 4u;
+}
+/* the next routine that nothing leads to -> into the list. 0: there is none */
+static int ta_scan(ta_t *t)
+{
+    for (; t->at < t->size; t->at = (t->at & ~0x1FFFu) + 0x2000u) {
+        const uint8_t *const b = ta_host(t, t->at & ~0x1FFFu);
+        uint32_t o = t->at & 0x1FFFu;
+        if (o == 0)
+            t->slot = ta_slot(b);
+        if (t->slot == 4u)
+            continue;
+        for (; o < 0x1FF0u; o++) {
+            const uint32_t k = (t->at & ~0x1FFFu) + o;
+            if (ta_begins(b, o) && !(t->seen[k >> 5] & (1u << (k & 31u))) && cpu_sh2_jit_plausible(b + o, b + 0x1FFF)) {
+                t->at = k + 1u;
+                ta_want(t, k, 0x8000u + t->slot * 0x2000u);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 void nes_translate_ahead(nes_t *n, void *work, uint32_t bytes)
 {
     ta_t t;
-    uint32_t i, words, room = TA_SURE;
+    uint32_t i, words, room = TA_SURE, count = 0;
     if (n->prg_size > 0x80000u || n->prg_size < 0x4000u || !n->cpu.sh2_jtab)
         return;
     cpu_sh2_jit_flush();
@@ -5676,6 +5822,7 @@ void nes_translate_ahead(nes_t *n, void *work, uint32_t bytes)
     t.m = t.q + 4096;
     t.mmask = 1023u;
     t.qin = t.qout = t.min = t.mout = 0;
+    t.at = t.slot = 0;
     for (i = 0; i < 4; i++) {
         const uint8_t *const p = n->cpu.rmap[0x80 + i * 32];
         if (!p)
@@ -5723,19 +5870,20 @@ void nes_translate_ahead(nes_t *n, void *work, uint32_t bytes)
         uint32_t it, off, pc, last, to, next;
         const uint8_t *h;
         int r;
-        if (t.qin == t.qout) {               /* nothing sure left: the next that looks like code */
-            room = TA_MAYBE;
-            for (;;) {
-                if (t.min == t.mout)
-                    return;
+        if (t.qin == t.qout) {
+            if (t.min != t.mout) {           /* nothing sure left: the next that looks like code */
+                room = TA_MAYBE;
                 it = t.m[t.mout++ & t.mmask];
                 off = it & 0xFFFFFFu;
                 h = ta_host(&t, off);
-                if (!(t.seen[off >> 5] & (1u << (off & 31u))) &&
-                    cpu_sh2_jit_plausible(h, ta_host(&t, off | 0x1FFFu)))
-                    break;
+                if ((t.seen[off >> 5] & (1u << (off & 31u))) || !cpu_sh2_jit_plausible(h, ta_host(&t, off | 0x1FFFu)))
+                    continue;
+                t.seen[off >> 5] |= 1u << (off & 31u);
+            } else {                         /* nothing of that either: what looks like it anywhere */
+                if (!ta_scan(&t))
+                    return;
+                continue;
             }
-            t.seen[off >> 5] |= 1u << (off & 31u);
         } else {
             it = t.q[t.qout++ & t.qmask];
         }
@@ -5743,7 +5891,7 @@ void nes_translate_ahead(nes_t *n, void *work, uint32_t bytes)
         pc = 0x8000u + (it >> 24) * 0x2000u + (off & 0x1FFFu);
         h = ta_host(&t, off);
         r = cpu_sh2_jit_ahead(h, pc, room, &last);
-        if (r < 0)
+        if (r < 0 || ++count >= TA_MOST)
             return;
         if (!r)
             last = pc;                       /* (one for the interpreter) */
