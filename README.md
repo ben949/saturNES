@@ -1,7 +1,7 @@
 ![image alt](https://github.com/ben949/saturNES/blob/dd79b203d71e739eba6ec020578c829f4fa38ca9/image.png)
 
 saturNES is an NES emulator for the Sega Saturn, which contains a good amount of mapper support, including certain bootleg mappers (Super Mario World, Donkey Kong Country 4.) It also runs Famicom Disk System games, with their sound channel and saves.
-This emulator was created with a combination of AI models, those being DeepSeek, Gemini 4 Neon, and Claude Opus 5.5/5.6. The large majority of the work was done by Claude Opus 5.5/5.6, followed by Gemini, then a minute amount of DeepSeek.
+This emulator was created with a combination of AI models, those being DeepSeek, Gemini 4 Neon, and Claude Opus 5.5/5.6. The large majority of the work was done by Claude Opus 5.5/5.6, followed by Gemini, then a minute amount of DeepSeek. To use this emulator, you MUST build it from source. To my knowledge, there is no current way on a SAROO, or any Saturn ODE (Fenrir, Satiator) to have ROMs placed on the SD and ran in the emulator. Parts of this README were written by AI as well, but I have done my best to vet it and make sure it all makes sense.
 This emulator is only tested on a SAROO with the 16 MB expansion. There are modes this emulator has to utilize all other expansion carts, along with no expansion cart,  and could possibly work on a CD-R. This has not been tested though.
 
 If you want to build this emulator, you will need to install libyaul (https://github.com/yaul-org/libyaul), along with xorriso, a C compiler (gcc for example) and Python 3. 
@@ -65,7 +65,7 @@ This goes for battery saves and Famicom Disk System saves. Save states (R + X) a
 
 ## Which cartridge do I need?
 
-None of the 61 games it was tested with need one, disk games included. This was worked out from memory sizes and tests on a PC; on a real Saturn only the SAROO has been tried.
+None of the games it was tested with need one, disk games included. This was worked out from memory sizes and tests on a PC; on a real Saturn only the SAROO has been tried.
 
 | Cartridge | What it gives you |
 |---|---|
