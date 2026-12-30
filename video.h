@@ -4,7 +4,8 @@
  * the four NES nametables (one per 32x32 quarter), with a per-line scroll
  * table giving every line its own X and Y (fine scrolling, split screens).
  * Sprites: VDP1, one normal-sprite command per NES sprite.
- * Text (menus, borders, the stats overlay): VDP2 NBG1, 8x8 font, on top.
+ * Text (borders, the stats overlay): VDP2 NBG1, 8x8 font, on top.
+ * Menus: one picture on NBG0, made by ui.c.
  */
 #ifndef SATURNES_VIDEO_H
 #define SATURNES_VIDEO_H
@@ -19,8 +20,11 @@
 /* nes_rgb555: [emphasis 0-7][64] */
 void video_init(const uint16_t *nes_rgb555, ppu_page_t *pool, const uint8_t *pool_mem);
 
-/* Menus: a 40x30 character grid. */
-void video_text_grid(const uint8_t grid[TEXT_ROWS][TEXT_COLS]);
+/* The menus: a picture of 320 x 240 dots (ui.h). It stays until a game begins; before the first
+ * video_menu_on nothing of it is seen. x, y, w, h: the part that has changed */
+void video_menu_on(const uint16_t colours[256]);
+void video_menu_copy(const uint8_t *picture, int x, int y, int w, int h);
+/* Text over the game: a 40x30 character grid. */
 void video_text_line(int row, int col, const char *s);   /* on black, direct */
 void video_text_clear(int row, int col, int n);
 

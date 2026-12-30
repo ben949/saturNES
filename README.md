@@ -27,15 +27,27 @@ DISCLAIMER: This emulator has not been thorougly tested even on hardware, and em
 | L + R | Statistics on / off |
 | A + B + C + Start | Save, and back to the game list |
 
-In the game list, A opens a folder or starts a game, B goes back to the folder before, up and down choose a game on the page, L and R turn the page, C opens the saves and X, Y or Z opens the settings. In the list of saves L and R move a page up or down too.
+## Menus
+
+| In the game list | Does |
+|---|---|
+| Up, down | Choose a game on the page |
+| L, R | Turn the page |
+| A or Start | Start the game, or open the folder |
+| B | Back to the folder before |
+| C | Saves |
+| X | Settings |
+| Y + Z (in every menu) | Exit to the Saturn's CD player. On a SAROO, Start there goes back to the SAROO's menu |
+
+In the list of saves, L and R move a page up or down, and A deletes a save (it asks first).
 
 ## Settings
 
-Press X, Y or Z in the game list. Settings are kept with the saves, and count from the next game you start.
+Press X in the game list. Settings are kept with the saves, and count from the next game you start.
 
 | Setting | Values |
 |---|---|
-| screen | **4:3** (default): the picture fills the screen, as on a TV. **16:15**: pixel perfect, every NES pixel is one Saturn pixel, with borders left and right |
+| Screen | **4:3** (default): the picture fills the screen, as on a TV. **16:15**: pixel perfect, every NES pixel is one Saturn pixel, with borders left and right |
 
 ## Saving: leave the game before you switch off!
 

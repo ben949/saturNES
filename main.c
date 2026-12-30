@@ -28,6 +28,7 @@
  *                           Start = Start
  *                           A+B+C+Start = save, back to the list
  *                           Reset button = save, restart the console
+ *                           Y + Z in the menus = to the console's CD player
  *                           L + R = show/hide the frame-rate counter
  */
 #include <yaul.h>
@@ -1743,7 +1744,7 @@ _pak_entry(uint32_t e)
         return _pak_at(2048u + e * PAK_ENTRY);
 }
 
-/* Line k of the folder shown (for ui_draw_menu) */
+/* Line k of the folder shown */
 static const char *
 _menu_item(int k, int *is_folder)
 {
@@ -2128,7 +2129,10 @@ _state_write_job(const game_t *g)
 /* ------------------------------------------------------------------------ */
 /* Screens                                                                  */
 
-static ui_target_t _screen;                            /* menu text */
+/* The menus' picture is made in low work RAM and copied to the screen. While a game is in there
+ * ("saving", "reading the save") it is made in the packer's tables, which are not in use then. */
+static uint8_t *_canvas;
+static bool _rom_there;                                 /* ROM_BUFFER holds a game's data */
 
 static uint16_t
 _buttons(void)
@@ -2152,31 +2156,150 @@ _wait_vblank(void)
         }
 }
 
+/* What was drawn goes to the screen */
 static void
 _canvas_show(void)
 {
-        video_text_grid(_screen.grid);
-}
+        int x, y, w, h;
 
-static ui_target_t *
-_canvas_clear(void)
-{
-        memset(_screen.grid, ' ', sizeof(_screen.grid));
-        return &_screen;
+        while (ui_changed(&x, &y, &w, &h))
+                video_menu_copy(_canvas, x, y, w, h);
+        video_menu_on(ui_colours);
 }
 
 static void
 _show_status(const char *title, const char *line)
 {
-        ui_target_t *t = _canvas_clear();
-        ui_draw_status(t, title, line);
+        _canvas = _rom_there ? (uint8_t *)SAVE_WORK : ROM_BUFFER;
+        ui_wait(_canvas, title, line);
         _canvas_show();
+}
+
+/* The click of a button: a slot that the sound driver does not use, and a place in sound RAM
+ * that is made anew for each game (its DMC samples) */
+#define CLICK_SLOT      ((volatile uint16_t *)(0x25B00000UL + 31u * 0x20u))
+#define CLICK_AT        SND_DMC
+
+static void
+_click_off(void)
+{
+        CLICK_SLOT[0] = 0x1000;          /* key off (or each key on in a game would start it again) */
+}
+
+static void
+_click(void)
+{
+        static const uint16_t regs[12] = {
+                0, CLICK_AT & 0xFFFF, 0, UI_CLICK_N - 2, 0x001F, 0x3C1F, 37, 0,
+                0x7800, 0, 0, 0xE000             /* 22 kHz; both sides */
+        };
+        int i;
+
+        _click_off();
+        for (i = 0; i < 200; i++)                /* (it takes a sample or two) */
+                (void)CLICK_SLOT[0];
+        for (i = 1; i < 12; i++)
+                CLICK_SLOT[i] = regs[i];
+        CLICK_SLOT[0] = 0x1810 | (CLICK_AT >> 16);       /* on, once, 8 bits */
+}
+
+/* The pad in the menus */
+static struct {
+        uint16_t now, before;
+        uint8_t fresh;                   /* a new screen: what is held does not count (an answer takes a field or two) */
+        uint32_t held, page_held;
+} _keys;
+
+static bool _settings_changed;
+static bool _settings_save(void);
+
+static void
+_screen_new(ui_kind_t kind)
+{
+        _canvas = ROM_BUFFER;
+        ui_screen(_canvas, kind);
+        _keys.fresh = 3;
+        _keys.held = _keys.page_held = 0;
+}
+
+/* One field of a menu */
+static void
+_field(void)
+{
+        _wait_vblank();
+        _canvas_show();
+        ui_tick();
+}
+
+/* Y + Z: to the console's own CD player (on a SAROO: Start there goes to its menu). Everything
+ * of ours stops first. It does not come back. */
+static void
+_exit_cd(void)
+{
+        int i;
+
+        if (_settings_changed)
+                (void)_settings_save();
+        _click_off();
+        cpu_intc_mask_set(15);
+        FRT_TIER = 0x01;                         /* no timer interrupts */
+        for (i = 0; i < 1000000 && (SMPC_SF8 & 1); i++) {        /* (the pads are being read) */
+        }
+        smpc_smc_sshoff_call();                  /* the second CPU, */
+        smpc_smc_sndoff_call();                  /* the sound CPU */
+        scu_ic_mask_set(SCU_IC_MASK_ALL);
+        for (i = 0; i < 14; i++)                 /* the interrupts are the BIOS's again */
+                scu_ic_ihr_set((scu_ic_interrupt_t)(SCU_IC_INTERRUPT_VBLANK_IN + i), NULL);
+        *(volatile uint16_t *)VDP2(0x020) = 0;   /* BGON: a black screen */
+        bios_cd_player_execute();
+}
+
+/* Wait a field -> the buttons pressed since the last time. Those that are on the screen go down for a
+ * moment, with a click, and only then something happens. */
+static uint16_t
+_menu_keys(void)
+{
+        static const uint16_t pad[8] = {         /* (UI_A ... UI_R) */
+                PERIPHERAL_DIGITAL_A, PERIPHERAL_DIGITAL_B, PERIPHERAL_DIGITAL_C, PERIPHERAL_DIGITAL_X,
+                PERIPHERAL_DIGITAL_Y, PERIPHERAL_DIGITAL_Z, PERIPHERAL_DIGITAL_L, PERIPHERAL_DIGITAL_R
+        };
+        const uint16_t yz = PERIPHERAL_DIGITAL_Y | PERIPHERAL_DIGITAL_Z;
+        uint16_t press;
+        bool out;
+        int i, which = 0;
+
+        _field();
+        _keys.before = _keys.now;
+        _keys.now = _buttons();
+        if (_keys.fresh) {
+                _keys.fresh--;
+                _keys.before = _keys.now;
+        }
+        press = _keys.now & (uint16_t)~_keys.before;
+        if (press == 0)
+                return 0;
+        out = (_keys.now & yz) == yz && (press & yz) != 0;       /* (one a little after the other) */
+        for (i = 0; i < 8; i++)
+                if ((press | (out ? yz : 0)) & pad[i])
+                        which |= 1 << i;
+        which = ui_press(which, 1);
+        if (which) {
+                _click();
+                for (i = 0; i < 7; i++)
+                        _field();
+                ui_press(which, 0);
+                _click_off();
+        }
+        if (out)
+                _exit_cd();
+        return press;
 }
 
 /* Two opposite buttons with auto-repeat; returns -1 (neg), 0 or +1 (pos). */
 static int
-_menu_dir(uint16_t now, uint16_t before, uint32_t *held, uint16_t neg, uint16_t pos)
+_menu_dir(uint32_t *held, uint16_t neg, uint16_t pos)
 {
+        const uint16_t now = _keys.now, before = _keys.before;
         const uint16_t both = neg | pos;
         int dir = 0;
 
@@ -2196,18 +2319,18 @@ _menu_dir(uint16_t now, uint16_t before, uint32_t *held, uint16_t neg, uint16_t 
 
 /* Up/down: one line. */
 static int
-_menu_move(uint16_t now, uint16_t before, uint32_t *held)
+_menu_move(void)
 {
-        return _menu_dir(now, before, held, PERIPHERAL_DIGITAL_UP, PERIPHERAL_DIGITAL_DOWN);
+        return _menu_dir(&_keys.held, PERIPHERAL_DIGITAL_UP, PERIPHERAL_DIGITAL_DOWN);
 }
 
 /* L/R: the cursor a screenful up or down. Stops at the first and last line
  * (up/down go round). */
 static int32_t
-_menu_page(uint16_t now, uint16_t before, uint32_t *held, int32_t cursor, int32_t count)
+_menu_page(int32_t cursor, int32_t count)
 {
         cursor += UI_LIST_ROWS *
-            _menu_dir(now, before, held, PERIPHERAL_DIGITAL_L, PERIPHERAL_DIGITAL_R);
+            _menu_dir(&_keys.page_held, PERIPHERAL_DIGITAL_L, PERIPHERAL_DIGITAL_R);
         if (cursor >= count)
                 cursor = count - 1;
         return cursor < 0 ? 0 : cursor;
@@ -2314,7 +2437,7 @@ _bup_move(void)
                         if (_bup_find(BUP_DEVICE_EXTERNAL, d->filename, &len))
                                 continue;
                         if (k != 0)
-                                _show_status("copying the saves", d->comment);
+                                _show_status("Copying the saves", d->comment);
                         if (d->data_size == 0 || d->data_size > MOVE_BYTES || !_bup_name_free(BUP_DEVICE_EXTERNAL) ||
                             bup_status(BUP_DEVICE_EXTERNAL, 0, &st) != BUP_OK ||
                             st.free_blocks * st.block_size < d->data_size + 3 * st.block_size ||
@@ -2331,217 +2454,241 @@ _bup_move(void)
         }
 }
 
+/* The list of settings: there is one */
+static const char *
+_setting_name(int k, const char **right)
+{
+        (void)k;
+        *right = _settings.wide ? "4:3" : "16:15";
+        return "Screen";
+}
+
 static void
 _settings_screen(void)
 {
-        static const char *const value[2] = { "16:15", "4:3" };
-        uint16_t before = 0xFFFF;
-        bool redraw = true, changed = false;
-        const char *message = NULL;
+        static const char *const about = "4:3 fills the screen, as on a TV. "
+            "16:15 shows square pixels, with borders. For the next game you start.";
 
+        _screen_new(UI_SETTINGS);
+        ui_buttons("AChange|BBack");
+        ui_list(_setting_name, 1, 0);
+        ui_info("About This", about);
         while (true) {
-                uint16_t now, press;
+                const uint16_t press = _menu_keys();
 
-                if (redraw) {
-                        ui_target_t *t = _canvas_clear();
-                        ui_text(t, 2, 2, "settings");
-                        ui_text(t, 2, 4, "> screen      <");
-                        ui_text(t, 18, 4, value[_settings.wide]);
-                        ui_text(t, 18 + (int)strlen(value[_settings.wide]) + 1, 4, ">");
-                        if (_settings.wide)
-                                ui_text(t, 4, 9, "fills the screen");
-                        if (message)
-                                ui_text(t, 2, 25, message);
-                        ui_text(t, 2, 27, "b back");
-                        _canvas_show();
-                        redraw = false;
-                }
-                _wait_vblank();
-                now = _buttons();
-                press = now & ~before;
-                if (before == 0xFFFF)
-                        press = 0;
-                before = now;
                 if (press & (PERIPHERAL_DIGITAL_LEFT | PERIPHERAL_DIGITAL_RIGHT |
                              PERIPHERAL_DIGITAL_A | PERIPHERAL_DIGITAL_C)) {
                         _settings.wide ^= 1;
                         video_set_wide(_settings.wide);
-                        changed = true;
-                        message = NULL;
-                        redraw = true;
-                }
-                if (press & (PERIPHERAL_DIGITAL_B | PERIPHERAL_DIGITAL_START)) {
-                        if (changed && !_settings_save()) {
-                                message = "could not save the settings";
-                                changed = false;
-                                redraw = true;
-                                continue;
-                        }
-                        return;
+                        _settings_changed = true;
+                        ui_list_to(0);
+                        ui_info("About This", about);
+                } else if (press & (PERIPHERAL_DIGITAL_B | PERIPHERAL_DIGITAL_START)) {
+                        const bool save = _settings_changed;
+                        _settings_changed = false;
+                        if (!save || _settings_save())
+                                return;
+                        ui_info("Notice", "Could not save the settings");
                 }
         }
+}
+
+/* (low work RAM, behind _dir: high work RAM is full) */
+typedef struct {
+        const char *names[MAX_SAVES];
+        uint16_t blocks[MAX_SAVES];
+        char other[MAX_SAVES][36];      /* (40 name + " state" + NUL = 33) */
+} lists_t;
+#define _saves          ((lists_t *)LWRAM(0xE4000))             /* 18.4 KB */
+
+static const char *
+_save_name(int k, const char **right)
+{
+        static char blocks[8];
+
+        blocks[0] = 0;
+        ui_add_uint(blocks, _saves->blocks[k]);
+        *right = blocks;
+        return _saves->names[k];
+}
+
+/* The saves there are -> how many (with many of them that takes a while) */
+static int32_t
+_saves_read(void)
+{
+        const char **const names = _saves->names;
+        char (*const other)[36] = _saves->other;
+        const int32_t n = _bup_list();
+        int32_t i;
+        uint32_t k;
+
+        for (i = 0; i < n; i++)
+                names[i] = NULL;
+        /* the games' names, from the pack's list of save names */
+        for (k = 0; n > 0 && k < _names_count; k++) {
+                const char *const e = (const char *)_pak_at(_names_at + k * 64u);
+                for (i = 0; i < n; i++) {
+                        const char *const f = _dir[i].filename;
+                        if (f[3] != e[0] || strncmp(f + 3, e, 8) != 0)
+                                continue;
+                        if (f[2] == 'T') {      /* "NST...": a state */
+                                strncpy(other[i], e + 16, 26);
+                                other[i][26] = 0;
+                                strcat(other[i], " State");
+                        } else {
+                                strncpy(other[i], e + 16, 35);
+                                other[i][35] = 0;
+                        }
+                        names[i] = other[i];
+                }
+        }
+        (void)_pak_failed();    /* (then some have their short name) */
+        for (i = 0; i < n; i++) {
+                if (names[i] == NULL) {
+                        memcpy(other[i], _dir[i].comment, 10);
+                        other[i][10] = 0;
+                        names[i] = other[i][0] ? other[i] : _dir[i].filename;
+                }
+                _saves->blocks[i] = _dir[i].block_size;
+        }
+        return n < 0 ? 0 : n;
 }
 
 static void
 _saves_screen(void)
 {
-        /* (low work RAM, behind _dir: high work RAM is full) */
-        typedef struct {
-                const char *names[MAX_SAVES];
-                uint16_t blocks[MAX_SAVES];
-                char other[MAX_SAVES][36];      /* (40 name + " state" + NUL = 33) */
-        } lists_t;
-        lists_t *const l = (lists_t *)LWRAM(0xE4000);           /* 18.4 KB */
-        const char **const names = l->names;
-        uint16_t *const blocks = l->blocks;
-        char (*const other)[36] = l->other;
-        ui_saves_t s;
-        uint16_t before = 0xFFFF;
-        uint32_t held = 0, page_held = 0;
-        bool redraw = true, reread = true;
+        int32_t cursor = 0, count = 0;
+        bool reread = true, confirm = false, info = true;
 
-        memset(&s, 0, sizeof(s));
-        s.names = names;
-        s.blocks = blocks;
-
+        _screen_new(UI_SAVES);
         while (true) {
-                uint16_t now, press;
+                uint16_t press;
+                int32_t to;
                 int mv;
-                int32_t page;
 
-                if (reread) {           /* (with many saves that takes a while) */
-                        const int32_t n = _bup_list();
-                        int32_t i;
-                        uint32_t k;
-                        for (i = 0; i < n; i++)
-                                names[i] = NULL;
-                        /* the games' names, from the pack's list of save names */
-                        for (k = 0; n > 0 && k < _names_count; k++) {
-                                const char *const e = (const char *)_pak_at(_names_at + k * 64u);
-                                for (i = 0; i < n; i++) {
-                                        const char *const f = _dir[i].filename;
-                                        if (f[3] != e[0] || strncmp(f + 3, e, 8) != 0)
-                                                continue;
-                                        if (f[2] == 'T') {      /* "NST...": a state */
-                                                strncpy(other[i], e + 16, 26);
-                                                other[i][26] = 0;
-                                                strcat(other[i], " state");
-                                        } else {
-                                                strncpy(other[i], e + 16, 35);
-                                                other[i][35] = 0;
-                                        }
-                                        names[i] = other[i];
-                                }
-                        }
-                        (void)_pak_failed();    /* (then some have their short name) */
-                        for (i = 0; i < n; i++) {
-                                if (names[i] == NULL) {
-                                        memcpy(other[i], _dir[i].comment, 10);
-                                        other[i][10] = 0;
-                                        names[i] = other[i][0] ? other[i] : _dir[i].filename;
-                                }
-                                blocks[i] = _dir[i].block_size;
-                        }
-                        s.count = n;
-                        if (s.cursor >= n)
-                                s.cursor = n ? n - 1 : 0;
-                        s.free_blocks = _bup_free_blocks();
-                        s.message = _bup_ok ? NULL : "no backup memory";
-                        s.device = (_bup_dev == BUP_DEVICE_EXTERNAL) ? "cartridge" : "internal";
+                if (reread) {
+                        count = _saves_read();
+                        if (cursor >= count)
+                                cursor = count ? count - 1 : 0;
+                        ui_list(_save_name, count, cursor);
+                        ui_foot(NULL);
                         reread = false;
                 }
-                if (redraw) {
-                        ui_target_t *t = _canvas_clear();
-                        ui_draw_saves(t, &s);
-                        _canvas_show();
-                        redraw = false;
+                if (info) {             /* the box: delete that one? Or how much is free */
+                        char text[64];
+                        text[0] = 0;
+                        if (confirm) {
+                                ui_buttons("AYes|BNo");
+                                ui_info("Delete?", _saves->names[cursor]);
+                        } else {
+                                ui_buttons(count ? "ADelete|BBack" : "BBack");
+                                if (_bup_ok) {
+                                        ui_add(ui_add_uint(ui_add(text, _bup_dev == BUP_DEVICE_EXTERNAL
+                                            ? "Cartridge, " : "Internal memory, "), _bup_free_blocks()),
+                                            count ? " blocks free" : " blocks free. No saves yet");
+                                } else {
+                                        ui_add(text, "No backup memory found");
+                                }
+                                ui_info("Backup Memory", text);
+                        }
+                        info = false;
                 }
 
-                _wait_vblank();
-                now = _buttons();
-                press = now & ~before;
-                if (before == 0xFFFF)
-                        press = 0;              /* ignore buttons still held */
-                mv = _menu_move(now, before == 0xFFFF ? now : before, &held);
-                page = _menu_page(now, before == 0xFFFF ? now : before, &page_held,
-                                  s.cursor, s.count);
-                before = now;
-
-                if (s.confirm) {
+                press = _menu_keys();
+                mv = _menu_move();
+                to = _menu_page(cursor, count);
+                if (confirm) {
                         if (press & PERIPHERAL_DIGITAL_A) {
-                                const bup_device_t dev = (s.cursor < _bup_n1) ? _bup_dev : BUP_DEVICE_INTERNAL;
-                                bup_delete(dev, _dir[s.cursor].filename);
+                                const bup_device_t dev = (cursor < _bup_n1) ? _bup_dev : BUP_DEVICE_INTERNAL;
+                                bup_delete(dev, _dir[cursor].filename);
                                 _bup_repair(dev);
                                 /* a deleted state is gone from memory too */
                                 if (_state_of.offset != 0 &&
-                                    strncmp(_dir[s.cursor].filename, _state_of.name, 11) == 0)
+                                    strncmp(_dir[cursor].filename, _state_of.name, 11) == 0)
                                         _state_of.offset = 0;
-                                s.confirm = 0;
-                                redraw = reread = true;
+                                confirm = false;
+                                info = reread = true;
                         } else if (press & (PERIPHERAL_DIGITAL_B | PERIPHERAL_DIGITAL_C)) {
-                                s.confirm = 0;
-                                redraw = true;
+                                confirm = false;
+                                info = true;
                         }
                         continue;
                 }
-                if (page != s.cursor) {
-                        s.cursor = page;
-                        redraw = true;
-                } else if (mv && s.count) {
-                        s.cursor = (s.cursor + mv + s.count) % s.count;
-                        redraw = true;
+                if (to == cursor && mv && count)
+                        to = (cursor + mv + count) % count;
+                if (to != cursor) {
+                        cursor = to;
+                        if (ui_list_to(cursor))
+                                ui_foot(NULL);
                 }
-                if ((press & PERIPHERAL_DIGITAL_A) && s.count) {
-                        s.confirm = 1;
-                        redraw = true;
-                }
-                if (press & PERIPHERAL_DIGITAL_B)
+                if ((press & PERIPHERAL_DIGITAL_A) && count)
+                        confirm = info = true;
+                else if (press & PERIPHERAL_DIGITAL_B)
                         return;
         }
+}
+
+/* Line k of the folder shown; a folder has a / behind its name */
+static const char *
+_game_name(int k, const char **right)
+{
+        static char name[52];
+        int is_folder;
+        const char *const s = _menu_item(k, &is_folder);
+
+        (void)right;
+        if (!is_folder)
+                return s;
+        name[0] = 0;
+        ui_add(ui_add(name, s), "/");
+        return name;
 }
 
 /* Game list. Returns with the chosen game in _game. */
 static void
 _menu(const char *message)
 {
-        ui_menu_t m;
-        uint16_t before = 0xFFFF;
-        uint32_t held = 0, page_held = 0;
-        bool redraw = true;
+        static const char *const no_disc = "The disc could not be read";
+        bool again = true, list = true;
+        int kind = 0;
 
+        _rom_there = false;
+        for (uint32_t i = 0; i < UI_CLICK_N; i += 2)
+                *SND_RAM(CLICK_AT + i) = (uint16_t)(((uint8_t)ui_click[i] << 8) | (uint8_t)ui_click[i + 1]);
         while (true) {
-                uint16_t now, press;
+                uint16_t press;
                 int mv;
                 int32_t page;
 
-                if (redraw) {
-                        m.item = _menu_item;
-                        m.folder = (_folder != ROOT_FOLDER) ? _folder_name : NULL;
-                        m.count = _folder_count;
-                        m.cursor = _cursor;
-                        m.kind = _folder_count
-                                ? (int)_be32(_pak_entry(_folder_first + (uint32_t)_cursor) + 60) : 0;
-                        m.hint = (m.kind == 1) ? "press X+Z to switch disks" : NULL;
-                        m.message = message;
-                        ui_target_t *t = _canvas_clear();
-                        ui_draw_menu(t, &m);
+                if (again) {
+                        _screen_new(UI_GAMES);
+                        list = true;
+                        again = false;
+                }
+                if (list) {
+                        ui_list(_game_name, _folder_count, _cursor);
+                        list = false;
+                        kind = -1;
+                }
+                if (kind < 0) {                 /* what is the chosen line? */
+                        kind = _folder_count
+                                ? (int)_be32(_pak_entry(_folder_first + (uint32_t)_cursor) + 60) : 3;
+                        ui_buttons(_folder_count == 0 ? (_folder != ROOT_FOLDER ? "BBack|CSaves|XSettings" : "CSaves|XSettings")
+                            : kind == 2 ? (_folder != ROOT_FOLDER ? "AOpen|BBack|CSaves|XSettings" : "AOpen|CSaves|XSettings")
+                            : (_folder != ROOT_FOLDER ? "APlay|BBack|CSaves|XSettings" : "APlay|CSaves|XSettings"));
                         if (_pak_failed())      /* (the next press reads it again) */
-                                ui_text(t, 2, 25, "the disc could not be read");
-                        _canvas_show();
-                        redraw = false;
+                                message = no_disc;
+                        ui_foot(message ? message : _folder_count == 0 ? "No games on this disc"
+                            : kind == 1 ? "X + Z to switch disk side"
+                            : _folder != ROOT_FOLDER ? _folder_name : NULL);
                 }
 
-                _wait_vblank();
-                now = _buttons();
-                press = now & ~before;
-                if (before == 0xFFFF)
-                        press = 0;
-                mv = _menu_move(now, before == 0xFFFF ? now : before, &held);
+                press = _menu_keys();
+                mv = _menu_move();
                 /* Up and down stay on the page and stop at its ends; only L and R
                  * turn it, with the cursor on the same line if there is one. */
                 page = _cursor + UI_LIST_ROWS *
-                    _menu_dir(now, before == 0xFFFF ? now : before, &page_held,
-                              PERIPHERAL_DIGITAL_L, PERIPHERAL_DIGITAL_R);
+                    _menu_dir(&_keys.page_held, PERIPHERAL_DIGITAL_L, PERIPHERAL_DIGITAL_R);
                 if (page < 0 || page / UI_LIST_ROWS > (_folder_count - 1) / UI_LIST_ROWS)
                         page = _cursor;
                 else if (page >= _folder_count)
@@ -2551,12 +2698,12 @@ _menu(const char *message)
                         if (to >= 0 && to < _folder_count && to / UI_LIST_ROWS == _cursor / UI_LIST_ROWS)
                                 page = to;
                 }
-                before = now;
 
-                if (page != _cursor) {
+                if (page != _cursor && _folder_count) {
                         _cursor = page;
                         message = NULL;
-                        redraw = true;
+                        ui_list_to(_cursor);
+                        kind = -1;
                 }
                 if ((press & (PERIPHERAL_DIGITAL_A | PERIPHERAL_DIGITAL_START)) && _folder_count) {
                         const uint32_t e = _folder_first + (uint32_t)_cursor;
@@ -2568,23 +2715,19 @@ _menu(const char *message)
                                 ok = _folder_open(e);
                         else if ((ok = _game_get(e, &_game)))
                                 return;
-                        message = ok ? NULL : "the disc could not be read";
-                        redraw = true;
+                        message = ok ? NULL : no_disc;
+                        list = true;
                 } else if ((press & PERIPHERAL_DIGITAL_B) && _folder != ROOT_FOLDER) {
-                        message = _folder_up() ? NULL : "the disc could not be read";
-                        redraw = true;
-                }
-                if (press & PERIPHERAL_DIGITAL_C) {
+                        message = _folder_up() ? NULL : no_disc;
+                        list = true;
+                } else if (press & PERIPHERAL_DIGITAL_C) {
                         _saves_screen();
                         message = NULL;
-                        before = 0xFFFF;
-                        redraw = true;
-                }
-                if (press & (PERIPHERAL_DIGITAL_X | PERIPHERAL_DIGITAL_Y | PERIPHERAL_DIGITAL_Z)) {
+                        again = true;
+                } else if (press & PERIPHERAL_DIGITAL_X) {
                         _settings_screen();
                         message = NULL;
-                        before = 0xFFFF;
-                        redraw = true;
+                        again = true;
                 }
         }
 }
@@ -2685,23 +2828,23 @@ _load_fds(const game_t *g)
         int r;
 
         if (_pak_bios == 0)
-                return "no FDS BIOS (bios/disksys.rom)";
+                return "No FDS BIOS (bios/disksys.rom)";
         if (padded >= ROM_MAX)
-                return "too big";
+                return "Too big";
         if (_pak_read(g->offset, ROM_BUFFER, padded) != 0 ||
             _crc32(ROM_BUFFER, g->size) != g->crc)
-                return "read error";
+                return "Read error";
         if (_pak_read(_pak_bios, mem + 0x8000, FDS_BIOS_BYTES) != 0)
-                return "read error";
+                return "Read error";
         _cart_ram_probe_high();                 /* (the disc is idle: as _load_game) */
         _dmc_req.on = 0;
         _dmc_job.on = 0;
         r = nes_load_fds(&_nes, ROM_BUFFER, g->size, mem, ROM_BUFFER + padded,
                          ROM_MAX - padded, _pool, POOL_PAGES);
         if (r == -3)
-                return "too big";
+                return "Too big";
         if (r != 0)
-                return "not a valid disk";
+                return "Not a valid disk";
         _nes.fds.id = g->crc;
         /* after the disk: room for states and saves (up to four sides) */
         at = (padded + fds_work_bytes(ROM_BUFFER, g->size) + 3u) & ~3u;
@@ -2749,18 +2892,18 @@ _load_game(const game_t *g)
         const bool over = !use_cart && padded == ROM_MAX + 2048u;
         uint8_t *const rom_buf = use_cart ? (uint8_t *)CART_RAM_CACHED : ROM_BUFFER;
         if (g->size < 16 || (padded > rom_max && !over))
-                return "too big";
+                return "Too big";
         if (over) {
                 if (!_state_is(g))
                         _state_of.offset = 0;      /* (another game's state is there) */
                 _st_raw = STATE_RAW + 2048;
         }
         if (_pak_read(g->offset, rom_buf, padded) != 0)
-                return "read error";
+                return "Read error";
         if (use_cart)
                 cpu_cache_purge();
         if (_crc32(rom_buf, g->size) != g->crc)
-                return "read error";
+                return "Read error";
         /* the disc is idle now: check the cartridge RAM above 4 MB, which the
          * boot probe leaves alone (see _cart_ram_probe_high) */
         _cart_ram_probe_high();
@@ -2775,8 +2918,8 @@ _load_game(const game_t *g)
         if (r != 0) {
                 const int mapper = (rom_buf[6] >> 4) | (rom_buf[7] & 0xF0);
                 if (nes_mapper_supported(mapper))
-                        return "not a valid rom";
-                strcpy(msg, "mapper ");
+                        return "Not a valid ROM";
+                strcpy(msg, "Mapper ");
                 ui_format_uint(msg + 7, (uint32_t)mapper);
                 strcat(msg, " not supported yet");
                 return msg;
@@ -3199,12 +3342,13 @@ _run_game(const game_t *g)
         bool overlay_on = false;
         int i;
 
-        _show_status("loading", g->name);
+        _show_status("Loading", g->name);
+        _rom_there = true;
         if ((err = _load_game(g)) != NULL)
                 return err;
 
         if (g->fds || _nes.battery)
-                _show_status("reading the save", g->name);
+                _show_status("Reading the save", g->name);
         if (g->fds)
                 _fds_restore(g);
         if (_nes.battery) {
@@ -3384,22 +3528,22 @@ _run_game(const game_t *g)
         _stop_pipeline();
         cpu_cache_purge();                   /* the slave used the packer */
         if (_nes.battery && memcmp(_nes.wram, _sram_saved, SAVE_RAM_BYTES) != 0) {
-                _show_status("saving", g->name);
+                _show_status("Saving", g->name);
                 if (_save_write(g, _nes.wram, 1)) {
                         if (_kept_game == g->offset)
                                 _kept_game = 0;
                 } else {
                         memcpy(_sram_kept, _nes.wram, SAVE_RAM_BYTES);
                         _kept_game = g->offset;
-                        err = "NOT SAVED: make room, start it again";
+                        err = "Not saved: make room, start it again";
                 }
         }
         if (g->fds && _fds_diff && _nes.fds.written) {
-                _show_status("saving", g->name);
+                _show_status("Saving", g->name);
                 if (!_fds_pack_changes())
-                        err = "NOT SAVED: too much on the disk";
+                        err = "Not saved: too much on the disk";
                 else if (!_bup_put(g->save_name, g->name, _st_pack, _fds_packed, _st_pack_max))
-                        err = "NOT SAVED: backup memory is full";
+                        err = "Not saved: backup memory is full";
         }
         smpc_smc_resenab_call();             /* the Reset button restarts the console again */
         if (_reset_go && err == NULL) {
@@ -3422,7 +3566,7 @@ main(void)
         cpu_dual_comm_mode_set(CPU_DUAL_ENTRY_POLLING);
         cpu_dual_slave_set(_slave_entry);
 
-        _show_status("saturNES", NULL);
+        _show_status("Starting", NULL);
         save_work(SAVE_WORK);
         _bup_start();
         _settings_load();
@@ -3430,7 +3574,7 @@ main(void)
         video_set_wide(_settings.wide);
         _read_game_list();
         if (_folder_count == 0)
-                message = (_pak_fad == 0) ? "games.pak not found" : NULL;
+                message = (_pak_fad == 0) ? "GAMES.PAK not found" : NULL;
 
         while (true) {
                 _menu(message);

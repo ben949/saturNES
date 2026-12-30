@@ -1,39 +1,48 @@
-/* ui.h - plain text screens on a 40x30 character grid */
+/* ui.h - what the menus look like: 320 x 240 dots of 256 colours, made in a picture in low work RAM (UI_PICTURE bytes).
+ * What was changed is noted: main.c takes it with ui_changed and copies it to the screen. */
 #ifndef SATURNES_UI_H
 #define SATURNES_UI_H
 #include <stdint.h>
 
-#define UI_COLS 40
-#define UI_ROWS 30
-#define UI_LIST_ROWS 19            /* games or saves on the screen at once */
+#define UI_W 320
+#define UI_H 240
+#define UI_PICTURE (UI_W * UI_H)
+#define UI_LIST_ROWS 15            /* games or saves on the screen at once */
 
-typedef struct {
-    uint8_t grid[UI_ROWS][UI_COLS];   /* characters; ' ' = empty */
-} ui_target_t;
+/* the pad's buttons, for ui_press */
+enum { UI_A = 1, UI_B = 2, UI_C = 4, UI_X = 8, UI_Y = 16, UI_Z = 32, UI_L = 64, UI_R = 128 };
 
-typedef struct {
-    const char *(*item)(int k, int *is_folder);   /* the name of line k (valid until the next call) */
-    const char *folder;            /* the folder shown, NULL: the first list */
-    int count, cursor;
-    int kind;                      /* of the line under the cursor: 2 is a folder */
-    const char *message;           /* or NULL */
-    const char *hint;              /* a line about the game under the cursor, or NULL */
-} ui_menu_t;
+typedef enum { UI_GAMES, UI_SETTINGS, UI_SAVES, UI_WAIT } ui_kind_t;
 
-typedef struct {
-    const char *const *names;
-    const uint16_t *blocks;
-    int count, cursor;
-    int confirm;
-    uint32_t free_blocks;
-    const char *device;            /* "internal" / "cartridge" */
-    const char *message;
-} ui_saves_t;
+extern const uint16_t *const ui_colours;      /* 256 */
+extern const int8_t *const ui_click;          /* a sound: 8 bits, 22 kHz */
+#define UI_CLICK_N 600
 
-void ui_text(ui_target_t *t, int col, int row, const char *s);
-void ui_draw_menu(ui_target_t *t, const ui_menu_t *m);
-void ui_draw_saves(ui_target_t *t, const ui_saves_t *s);
-void ui_draw_status(ui_target_t *t, const char *title, const char *line);
+/* A whole screen: UI_GAMES a list over all of it, UI_SETTINGS and UI_SAVES a list and a box of text at its right,
+ * UI_WAIT one box in the middle. `picture`: where it is made */
+void ui_screen(uint8_t *picture, ui_kind_t kind);
+void ui_wait(uint8_t *picture, const char *title, const char *line);
+
+/* The row of buttons: "APlay|CSaves": a button's letter, then what it does */
+void ui_buttons(const char *row);
+/* These go down (those of them that are on the screen: comes back with them), or up again (down = 0) */
+int ui_press(int which, int down);
+
+/* The list: line k's name, *right = what stands at its right end (NULL: nothing) */
+typedef const char *(*ui_name_t)(int k, const char **right);
+void ui_list(ui_name_t name, int count, int cursor);
+int ui_list_to(int cursor);        /* the cursor there; 1: that was another page */
+void ui_foot(const char *note);    /* under it: the page, and a note at the right (or NULL) */
+void ui_tick(void);                /* each field: a name that is too long goes round */
+
+/* The box at the right: the text over it, and what is in it */
+void ui_info(const char *head, const char *text);
+
+/* One place that has changed since it was last asked for; 0: none */
+int ui_changed(int *x, int *y, int *w, int *h);
+
+char *ui_add(char *to, const char *s);        /* s behind `to` -> its new end */
+char *ui_add_uint(char *to, uint32_t v);
 void ui_format_uint(char *out, uint32_t v);
 
 #endif

@@ -8,6 +8,7 @@
  *       the 64th block is blank. A pool page holds 1 KB of NES CHR (64
  *       tiles); as 16-colour 8x8 cells that is 64 x 32 bytes.
  *       Cell number = page * 64 + tile (12 bits: 1-word pattern names).
+ *       In the menus: their picture, 512 x 240 dots of 256 colours (up to the blank block).
  *   B0  NBG0 maps, one per slot: 64x64 cells, 1-word pattern names (8 KB).
  *       Quarter (q & 1, q >> 1) holds NES nametable q; rows 30-31 of each
  *       quarter are blank and serve lines with the background turned off.
@@ -17,7 +18,7 @@
  *   B1  NBG1 font cells, and the back screen colour.
  * Colour RAM (mode 0): 0-255 the background: four NES palettes for each colour set (a
  *   game can change its colours on the way down the screen: see _sets), 256 + 128 the
- *   text, 512-767 the sprites, as the background.
+ *   text, 512-767 the sprites, as the background, 768-1023 the menus.
  * VDP1 VRAM:
  *   0x00000  header: system clip, local coordinates (NES x 0 = screen x 32),
  *            then a "skip and jump" whose target selects the slot's list
@@ -261,17 +262,6 @@ _text_pnd(int c)
         if (c < 32 || c > 127)
                 c = '?';
         return PND(TEXT_PAL, FONT_CHAR + (c - 32));
-}
-
-void
-video_text_grid(const uint8_t grid[TEXT_ROWS][TEXT_COLS])
-{
-        volatile uint16_t *map = (volatile uint16_t *)TEXT_MAP;
-        int r, c;
-
-        for (r = 0; r < TEXT_ROWS; r++)
-                for (c = 0; c < TEXT_COLS; c++)
-                        map[r * 64 + c] = _text_pnd(grid[r][c]);
 }
 
 void
@@ -556,12 +546,70 @@ _res_set(int hi)
         VDP2_REG16(0x000) = (uint16_t)(0x8010 | (hi ? 2 : 0));
 }
 
+/* The menus' picture on NBG0, instead of the game's cells. Its registers are written here only
+ * (Yaul's copies of them are not sent again); what a game needs is put back at its start. */
+static uint8_t _menu;
+void
+video_menu_on(const uint16_t colours[256])
+{
+        volatile uint16_t *const cram = (volatile uint16_t *)VDP2_CRAM_MODE_0_OFFSET(3, 0, 0);
+        int i;
+
+        if (_menu)
+                return;
+        _menu = 1;
+        for (i = 0; i < TEXT_COLS; i++)
+                _text_column(i, ' ');
+        for (i = 0; i < 256; i++)
+                cram[i] = colours[i];
+        VDP2_REG16(0x028) = 0x0012;                  /* CHCTLA: NBG0 a bitmap, 512 x 256, 256 colours */
+        VDP2_REG16(0x02C) = 0;                       /* BMPNA */
+        VDP2_REG16(0x03C) = 0;                       /* MPOFN: from bank A0 on */
+        for (i = 0x070; i < 0x078; i += 2)
+                VDP2_REG16((uint32_t)i) = 0;         /* no scrolling, */
+        VDP2_REG16(0x078) = 1;                       /* not stretched, */
+        VDP2_REG16(0x07A) = 0;
+        VDP2_REG16(0x09A) = 0;                       /* SCRCTL: no tables for the lines, */
+        VDP2_REG16(0x0D0) = 0;                       /* and no windows */
+        VDP2_REG16(0x0D4) = 0;
+        VDP2_REG16(0x0E4) = 0x0003;                  /* CRAOFA: NBG0's colours from 768 on */
+        VDP2_REG16(0x020) = 0x0003;                  /* BGON */
+}
+
+/* A part of it, from a picture with 320 dots a row */
+void
+video_menu_copy(const uint8_t *from, int x, int y, int w, int h)
+{
+        const int x1 = (x + w + 3) & ~3;
+
+        x &= ~3;
+        for (; h > 0; h--, y++) {
+                const uint32_t *s = (const uint32_t *)(const void *)(from + y * 320 + x);
+                volatile uint32_t *d = (volatile uint32_t *)(CELLS + (uint32_t)(y * 512 + x));
+                for (w = x; w < x1; w += 4)
+                        *d++ = *s++;
+        }
+}
+
+static void
+_menu_off(void)
+{
+        if (!_menu)
+                return;
+        _menu = 0;
+        VDP2_REG16(0x020) = 0x0002;                  /* BGON: NBG1 only */
+        VDP2_REG16(0x028) = 0;                       /* CHCTLA: cells of 16 colours */
+        VDP2_REG16(0x09A) = 0x0006;                  /* SCRCTL: NBG0: X and Y for each line */
+        VDP2_REG16(0x0E4) = 0;                       /* CRAOFA */
+}
+
 void
 video_game_begin(void)
 {
         int c;
 
         _alarm = 0;
+        _menu_off();
         _res_set(_wide);
         for (c = 0; c < TEXT_COLS; c++)
                 _text_column(c, (!_wide && (c < 4 || c >= 36)) ? 1 : ' ');
